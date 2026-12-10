@@ -47,6 +47,7 @@ if [ "$dry" = 0 ]; then
     'native_async=Linux-ondemand-with-matched-idle;not-driver-floor-adapter' \
     'startup=planned-initial-rate-model-energy-minimum;outside-calibration=stable-endpoint-trend-estimate' \
     'preplay=per-round-four-OPP-predictions-with-timestamps-hashes-before-service' \
+    'sync_preplay=not-available-without-independent-Sync-model;use-sync-incremental-for-Sync-DVFS' \
     'supplement_scope=250-rps-held-out-rate;not-new-message-content;no-model-refit' \
     'capacity-exceeded=highest-capacity-best-effort;not-slo-feasible' \
     'timeout=existing-cooperative-3600s-runner-guard-including-setup;not-a-new-service-only-hard-timeout' \
@@ -62,6 +63,8 @@ run_case() {
   echo "[matrix] rate=$rate case=$label rounds=3 requests=18000 D_ms=$limit_ms"
   predict_limits='50 100 200 400 800 1000'
   [ "$policy" != ondemand-enclave-algo ] || predict_limits=$limit_ms
+  # This legacy matrix has Async calibration only; do not label it as a Sync forecast.
+  [ "$mode" != sync ] || predict_limits=
   if sh ./run-sign-service.sh \
     --mode "$mode" --workers 3 --reserve-slots "$slots" \
     --arrival-profile constant --requests 18000 --interval-us "$interval" \

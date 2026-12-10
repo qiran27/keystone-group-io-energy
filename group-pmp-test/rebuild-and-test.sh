@@ -1280,6 +1280,26 @@ deploy_example() {
   cp -v "$enclave_build_dir/$EXAMPLE_NAME/group-pmp-sign-master.eapp_riscv" "$deploy_dir/"
   cp -v "$enclave_build_dir/$EXAMPLE_NAME/group-pmp-sign-worker.eapp_riscv" "$deploy_dir/"
   cp -v "$SCRIPT_DIR/run-sign-service.sh" "$deploy_dir/"
+  cp -v "$SCRIPT_DIR/run-sign-sync-baseline.sh" "$deploy_dir/"
+  # Keep the independently measured Sync model when deploy is regenerated.
+  if [ -r "$SCRIPT_DIR/sync-model.csv" ]; then
+    cp -v "$SCRIPT_DIR/sync-model.csv" "$deploy_dir/"
+    cmp "$SCRIPT_DIR/sync-model.csv" "$deploy_dir/sync-model.csv" || return 1
+  fi
+  {
+    echo 'source_revision=sign-sync-audit-v2-20261209'
+    echo 'sync_handoff_trace=sign-sync-handoff-trace-v1-20261209'
+    printf 'source_commit='
+    git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo UNAVAILABLE
+    echo 'source_status_begin'
+    git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null || true
+    echo 'source_status_end'
+    (cd "$SCRIPT_DIR" && sha256sum signing/admission.h signing/protocol.h signing/sync-audit.h \
+      eapp/group-pmp-sign-master.c eapp/group-pmp-sign-worker.c host/sign-service.hpp \
+      host/sign-prediction.hpp host/sign-sync-model.hpp signing/request-slo-dvfs.h \
+      host/sign-diagnostics.hpp signing/diagnostics-protocol.h \
+      run-sign-service.sh run-sign-sync-baseline.sh run-sign-sync-incremental.sh run-sign-sync-handoff.sh)
+  } > "$deploy_dir/sign-source-revision.txt"
   chmod +x "$deploy_dir/run-sign-service.sh"
   cp -v "$SCRIPT_DIR/run-sign-phase-comparison.sh" "$deploy_dir/"
   cp -v "$SCRIPT_DIR/run-sign-reserve-comparison.sh" "$deploy_dir/"

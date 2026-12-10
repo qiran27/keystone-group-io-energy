@@ -6,6 +6,9 @@
 #define SIGN_DIAG_CONFIG_OFFSET 4608
 #define SIGN_DIAG_OUTPUT_OFFSET 66048
 #define SIGN_DIAG_CAPACITY 2000
+#define SIGN_SYNC_TRACE_REVISION "sign-sync-handoff-trace-v1-20261209"
+#define SIGN_SYNC_TRACE_MAGIC UINT64_C(0x53594e4348444631)
+#define SIGN_SYNC_TRACE_MARKER_OFFSET 4640
 struct sign_diag_config { uint64_t magic, every, requests; };
 struct sign_diag_record { uint64_t tick, stage, id, batch; };
 struct sign_diag_header { uint64_t magic, every, count, dropped, finished; };
@@ -18,7 +21,9 @@ enum sign_diag_stage {
   SD_HOME_DONE_BEGIN, SD_HOME_DONE_RETURN, SD_RESERVE_TAKE_BEGIN,
   SD_RESERVE_TAKE_RETURN, SD_RESERVE_FINISH_BEGIN, SD_RESERVE_FINISH_RETURN,
   SD_PRECEDING_HOME_FINISH, SD_PRECEDING_DONE_BEGIN, SD_PRECEDING_DONE_RETURN,
-  SD_TAKE_MISS_BEGIN, SD_TAKE_MISS_RETURN
+  SD_TAKE_MISS_BEGIN, SD_TAKE_MISS_RETURN,
+  SD_SYNC_OUTPUT_BEGIN, SD_SYNC_OCALL_BEGIN, SD_SYNC_RECEIPT_ACK,
+  SD_SYNC_HOST_RECEIPT, SD_SYNC_HOST_INPUT, SD_SYNC_RESUME_BEGIN, SD_SYNC_RESUME_END
 };
 typedef char sign_diag_fits[(SIGN_DIAG_OUTPUT_OFFSET + sizeof(struct sign_diag_header) +
     SIGN_DIAG_CAPACITY*sizeof(struct sign_diag_record) <= 131072) ? 1 : -1];

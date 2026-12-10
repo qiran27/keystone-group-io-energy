@@ -6,7 +6,7 @@ implementation and not a production key service. No network or USB is required.
 ## Execution
 
 Host and Master run on CPU0. A pool of 1..9 resident Worker enclaves is distributed
-round-robin on CPU1..3, using the existing exclusive HSM lease and CFS-lite paths.
+round-robin on CPU1..3, using the exclusive HSM lease and common energy scheduler.
 Several Workers can share a core. There is no per-request enclave creation.
 The pool is created once per round and shut down after all responses drain.
 
@@ -26,15 +26,74 @@ Master yields via a blocking OCALL; Host waits for a completion event or the nex
 arrival timer. There is no deliberate idle busy-poll loop or periodic Worker
 OCALL. Final HSM completion notifications are committed before releasing leases.
 
-`--mode async` (default) retains the original credit-based pipeline. Host may
-publish more due requests while previous requests are outstanding. `--mode sync`
-uses blocking parallel waves: publish at most `workers` currently due requests,
-then wait for ALL responses in that wave before publishing another. Partial
-completion does not open the next wave. There is no waiting to fill a wave with
-future arrivals. This is a synchronous signing API baseline, NOT SQLite Sync
-file I/O and NOT a new SM scheduler. Both modes use identical Master/Worker code,
-pool placement, crypto, trusted snapshots, TSR authorization and event paths.
-Neither mode changes the offered arrival schedule; late requests stay late.
+`--mode async` (default) retains the original credit-based pipeline. `--mode sync`
+now means independent synchronous Workers: at most one outstanding request per
+Worker and at most `workers` globally. Each Host receipt opens a replacement
+credit without waiting for other Workers. Master will not reuse that Worker's
+home until the response mailbox returns from Host AND SM has reclaimed the slot.
+No shared reserves are allowed. `--mode sync-wave` retains the old whole-wave
+`sent == received` barrier for explicit historical-semantics comparisons.
+This changes signing only, not SQLite Sync I/O or the common energy scheduler.
+Both modes retain pool placement, cryptography, snapshots and TSR authorization.
+The mailbox OCALL is a transport/notification handoff, NOT proof that an admitted
+signature has finished. Workers sign through TSR and do not OCALL for each
+signature. Receipt of the identified result completes a synchronous request.
+Arrival plans never shift to wait; late requests stay in all-request statistics.
+
+Revision `sign-sync-per-worker-v1-20261208` uses signing wire protocol 2: rebuild
+Host, Master and Worker together. Old waveform measurements remain old Sync;
+the new `sync-wave` preserves its semantics, not a byte-identical old executable.
+After service, `sign_audit_sync` verifies every same-Worker dispatch follows the
+previous Host receipt using mailbox exchange order. The request CSV appends
+`dispatch_exchange,receipt_exchange,previous_id`. The `[sign-sync-proof]` log
+shows a concrete independent refill if observed. This audit and signature
+verification run outside the energy window; no per-request console tracing.
+
+## Sync Baseline Study
+
+Run from deploy after rebuilding. Start the external whole-board meter first:
+
+```sh
+sh ./run-sign-sync-baseline.sh /sign-service/per-worker-sync-v1-stage1 stage1 3
+```
+
+This runs one functional 2000-rps case, then old Sync/new Sync/Async at
+1500 and 2000 rps, three repeats each: 19 runs, each 18000 requests, fixed
+1500 MHz, burst 10, 256 bytes, three Workers, P95 <=100 ms. Evaluation ordering
+rotates. All fixed controls use N/N/N driver flags and the common scheduler.
+It stops on failure or absent refill proof, preserves outputs, and checks CPUs
+and deployed hashes. Return the whole directory and original meter recording.
+The functional case is separate, never pooled with the 18 evaluation rounds.
+
+After reviewing stage 1, collect the new Sync's OWN training data:
+
+```sh
+sh ./run-sign-sync-baseline.sh /energy-calibration/per-worker-sync-v1 calibrate 3
+```
+
+This separate phase collects 60 rounds: four OPPs x five rates
+(200/300/600/1500/2000) x three repeats, same 18000 requests. The first two
+rates provide low-load anchors; 600/1500 cover evaluation targets; 2000 probes
+saturation. Calibration uses N/Y/Y, progress capture and resident-idle recording
+for the eventual algorithm's driver configuration. Its training rounds are NOT
+held-out validation. No new Sync capacity/power/latency is inferred from Async.
+Sync+algorithm is intentionally not enabled against the existing Async curves;
+its 600/1500-rps evaluation must follow measured Sync calibration integration.
+
+Local delivery tool (never deployed):
+
+```sh
+python tools/summarize-sign-sync-baseline.py RAW_DIR NEW_REPORT_DIR
+```
+
+Produces round/group tables, invariant checks, per-Worker continuation gaps,
+input-phase 1s service-rate windows, source hashes and an energy-import template.
+Capacity is reported only for >=3 contiguous, continuously backlogged windows
+with completion-rate CV <=10%; otherwise it stays unavailable. This is an
+explicit measurement filter, not a proof of asymptotic capacity. Frequency is
+sampled evidence, not exact residency. Energy remains missing until a matched
+external-meter manifest with exact boundaries, original meter SHA and alignment
+evidence is supplied using `--energy-manifest`. Do not substitute prior power.
 
 ## Cryptography and security boundary
 

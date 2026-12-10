@@ -2,22 +2,25 @@
 set -eu
 cd "$(dirname "$0")"
 usage() {
-  echo "usage: $0 [--mode async|sync] [--workers 1..9] [--requests 1..100000] [--interval-us 0..60000000] [--burst 1..100000] [--input-bytes 0..1024] [--rounds 1..20] [--gap-seconds 0..600] [--cpu-freq sweep|max|ondemand|ondemand-enclave|KHZ] [--cpu-sample-ms 100..60000] [--sync-marker pulse|none] [--output /absolute/path]"
+  echo "usage: $0 [--mode async|sync|sync-wave] [--workers 1..9] [--requests 1..100000] [--interval-us 0..60000000] [--burst 1..100000] [--input-bytes 0..1024] [--rounds 1..20] [--gap-seconds 0..600] [--cpu-freq sweep|max|ondemand|ondemand-enclave|KHZ] [--cpu-sample-ms 100..60000] [--sync-marker pulse|none] [--output /absolute/path]"
   echo '--arrival-profile constant|low-high-low|phase-750-1000-750; phased runs use 20s per stage and burst 10'
   echo 'low-high-low: 16000 requests, interval-us 50000; phase-750-1000-750: 50000 requests, interval-us 13333'
-  echo '--cpu-freq ondemand-enclave-algo: Async, 1..9 workers on up to 3 lanes; topology-aware shared policy0 controller'
-  echo 'All modes use common-energy-sched-v2; frequency/scheduler energy coordination is targeted at Async algo only'
+  echo '--cpu-freq ondemand-enclave-algo: Async 1..9 workers, or Sync 3 workers with its own --sync-model; shared policy0 controller'
+  echo 'All modes retain common-energy-sched-v2; Sync algorithm reuses selection rules, not Async calibration'
   echo '--request-scheduler common-energy: the only scheduler; legacy baseline/continuation and algo-schedule selectors are retired'
   echo '--cpu-freq ondemand-enclave-idle: matched driver wait/idle settings, native ondemand selects frequencies'
   echo '--cpu-freq sweep: sequential fixed 375000, 500000, 750000, 1500000 kHz; rounds apply to EACH frequency.'
   echo '--reserve-slots auto|0..3: default auto, one shared reserve per Worker on each lane; Sync defaults to 0'
   echo '--wait-diagnostics N: 0 disables (default); N>0 samples every Nth request and traces all READY/ACK edges; diagnostic runs are NOT energy results'
-  echo '--calibration fixed: three Workers, Async K1, explicit fixed kHz; matched N/Y/Y driver, progress capture and 15s resident idle; no DVFS controller'
+  echo '--calibration fixed: three Workers, Async K1 or per-worker Sync K0, explicit fixed kHz; matched N/Y/Y driver, progress capture and 15s resident idle; no DVFS controller'
   echo '--calibration conditional: fixed-OPP request-risk training for 1..9 Workers; matched N/Y/Y, no controller; never mix with held-out validation'
   echo '--slo-deadline-ms 1..60000 --slo-percentile 1..100 --dvfs-window-ms 20..5000: defaults 100 / 95 / 200; curves must match percentile and window'
-  echo '--predict-deadlines-ms "50 100 ...": save immutable four-OPP forecasts before EACH constant-profile round; no control of native/fixed policies'
+  echo '--predict-deadlines-ms "50 100 ...": immutable four-OPP initial-rate forecasts before each round; no control of native/fixed policies'
+  echo '--sync-model /absolute/model.csv: frozen Sync K0 N/Y/Y measurements; required for Sync+algorithm and Sync predictions'
+  echo 'Sync+ondemand-enclave-idle uses native ondemand with matched N/Y/Y driver flags, without algorithm control'
+  echo 'phase-200-1200-200: 18000 requests, interval-us 50000, burst10; continuous 15s/10s/15s'
   echo 'Defaults: async, 3 Workers, 300 requests, 100000 us between bursts, 1 request/burst, 256 bytes, 3 rounds, 5s gap, max frequency, pulse markers.'
-  echo 'Sync: at most workers requests per wave, wait for all before the next wave. Async: original credit pipeline.'
+  echo 'Sync: independent blocking Workers, one request per Worker, at most workers outstanding; sync-wave: legacy whole-wave barrier. Async: original credit pipeline.'
   echo 'Start meter recording before this command; stop after COMPLETE. Markers are outside service windows.'
   echo 'Host+Master CPU0; persistent Workers distributed across CPU1-3. No network. Benchmark key only.'
 }
@@ -29,6 +32,8 @@ wait_diagnostics=0
 calibration=off
 deadline_ms=100 percentile=95 window_ms=200
 predict_limits=
+sync_model=
+unset GROUP_PMP_SIGN_SYNC_MODEL GROUP_PMP_SIGN_PREDICTION_MODE GROUP_PMP_SIGN_PREDICTION_PROFILE
 while [ "$#" -gt 0 ]; do
   case "$1" in -h|--help) usage; exit 0 ;; esac
   [ "$#" -ge 2 ] || { usage; exit 2; }
@@ -44,6 +49,7 @@ while [ "$#" -gt 0 ]; do
     --slo-percentile) percentile=$2 ;;
     --dvfs-window-ms) window_ms=$2 ;;
     --predict-deadlines-ms) predict_limits=$2 ;;
+    --sync-model) sync_model=$2 ;;
     --request-scheduler) scheduler=$2 ;;
     --arrival-profile) profile=$2 ;; --output) root=$2 ;; *) usage; exit 2 ;;
   esac
@@ -66,15 +72,29 @@ for limit in $predict_limits; do
   seen_limits="$seen_limits$limit "
 done
 if [ -n "$predict_limits" ]; then
-  [ "$profile" = constant ] && [ "$interval" -gt 0 ] || { echo 'Preplay prediction requires a positive constant arrival interval' >&2; exit 2; }
+  case "$profile" in constant|phase-200-1200-200) ;; *) echo 'Unsupported prediction profile' >&2; exit 2 ;; esac
+  [ "$interval" -gt 0 ] || { echo 'Preplay prediction requires a positive initial interval' >&2; exit 2; }
+fi
+if [ -n "$sync_model" ]; then
+  [ "$mode" = sync ] || { echo 'Sync models cannot be applied to Async or sync-wave' >&2; exit 2; }
+  case "$sync_model" in /*) ;; *) echo 'Use an absolute Sync model path' >&2; exit 2 ;; esac
+  export GROUP_PMP_SIGN_SYNC_MODEL=$sync_model
+fi
+if [ "$mode" = sync ] && { [ "$freq" = ondemand-enclave-algo ] || [ -n "$predict_limits" ]; }; then
+  [ -n "$sync_model" ] || { echo 'Sync requires its own frozen --sync-model; Async coefficients are not allowed' >&2; exit 2; }
+  [ "$workers/$requests/$bytes/$burst/$percentile/$window_ms" = 3/18000/256/10/95/200 ] || { echo 'Sync model study requires W3/N18000/bytes256/burst10/P95/W200ms' >&2; exit 2; }
+fi
+if [ -n "$predict_limits" ]; then
+  [ "$mode" != sync-wave ] || { echo 'No sync-wave model exists' >&2; exit 2; }
+  export GROUP_PMP_SIGN_PREDICTION_MODE=$mode GROUP_PMP_SIGN_PREDICTION_PROFILE=$profile
 fi
 export GROUP_PMP_SIGN_DEADLINE_MS=$deadline_ms GROUP_PMP_SIGN_PERCENTILE=$percentile GROUP_PMP_SIGN_DVFS_WINDOW_MS=$window_ms
 unset GROUP_PMP_POWER_CALIBRATION
 case "$calibration" in
   off) ;;
   fixed)
-    [ "$mode/$workers/$wait_diagnostics" = async/3/0 ] || { usage; exit 2; }
-    case "$reserves" in 1|auto) ;; *) usage; exit 2 ;; esac
+    [ "$workers/$wait_diagnostics" = 3/0 ] || { usage; exit 2; }
+    case "$mode/$reserves" in async/1|async/auto|sync/0|sync/auto) ;; *) usage; exit 2 ;; esac
     case "$freq" in 375000|500000|750000|1500000) ;; *) usage; exit 2 ;; esac
     export GROUP_PMP_POWER_CALIBRATION=fixed-v1 ;;
   conditional)
@@ -91,8 +111,8 @@ export GROUP_PMP_LEASE_PATH_TRACE=0
 [ "$wait_diagnostics" = 0 ] || export GROUP_PMP_LEASE_PATH_TRACE=1
 [ "$(( (requests - 1) / burst * interval ))" -le 3000000000 ] || { echo 'Schedule exceeds 3000 seconds' >&2; exit 2; }
 case "$root" in /*) ;; *) usage; exit 2 ;; esac
-case "$mode" in sync|async) ;; *) usage; exit 2 ;; esac
-if [ "$reserves/$mode" = auto/sync ]; then reserves=0; fi
+case "$mode" in sync|sync-wave|async) ;; *) usage; exit 2 ;; esac
+if [ "$reserves" = auto ] && [ "$mode" != async ]; then reserves=0; fi
 case "$reserves:$mode" in auto:async|0:*|[123]:async) ;; *) usage; exit 2 ;; esac
 case "$scheduler" in common-energy) ;; *) echo 'Use the common energy scheduler; old scheduler selectors are retired' >&2; exit 2 ;; esac
 if [ "$reserves" = auto ]; then
@@ -105,6 +125,7 @@ case "$profile" in
   constant) set -- ;;
   low-high-low) [ "$requests/$interval/$burst" = 16000/50000/10 ] || { usage; exit 2; }; set -- "$profile" ;;
   phase-750-1000-750) [ "$requests/$interval/$burst" = 50000/13333/10 ] || { usage; exit 2; }; set -- "$profile" ;;
+  phase-200-1200-200) [ "$requests/$interval/$burst" = 18000/50000/10 ] || { usage; exit 2; }; set -- "$profile" ;;
   *) usage; exit 2 ;;
 esac
 if [ "$freq" = sweep ]; then
@@ -121,6 +142,7 @@ if [ "$freq" = sweep ]; then
         --gap-seconds "$gap" --cpu-freq "$khz" --cpu-sample-ms "$sample_ms" \
         --slo-deadline-ms "$deadline_ms" --slo-percentile "$percentile" --dvfs-window-ms "$window_ms" \
         --predict-deadlines-ms "$predict_limits" \
+        --sync-model "$sync_model" \
         --sync-marker "$sync_marker" --reserve-slots "$reserves" --arrival-profile "$profile" --output "$sweep/freq-$khz"; then
       if [ "${SIGN_SERVICE_DRY_RUN:-0}" != 1 ]; then printf '%s,COMPLETE\n' "$khz" >> "$sweep/sweep-status.csv"; fi
     else
@@ -143,7 +165,7 @@ case "$freq" in
   max) export GROUP_PMP_CPU_FREQ_MODE=fixed ;;
   ondemand|ondemand-enclave) export GROUP_PMP_CPU_FREQ_MODE=ondemand ;;
   ondemand-enclave-algo|ondemand-enclave-idle)
-    [ "$mode" = async ] || { usage; exit 2; }
+    [ "$mode" != sync-wave ] || { usage; exit 2; }
     [ "$freq" != ondemand-enclave-idle ] || [ "$workers" = 3 ] || { usage; exit 2; }
     export GROUP_PMP_CPU_FREQ_MODE=ondemand
     if [ "$freq" != ondemand-enclave-idle ]; then export GROUP_PMP_SIGN_REQUEST_DVFS=direct-energy; fi ;;
@@ -158,6 +180,7 @@ if [ "${SIGN_SERVICE_DRY_RUN:-0}" = 1 ]; then
   echo "slo_deadline_ms=$deadline_ms slo_target_percentile=$percentile dvfs_window_ms=$window_ms slo_percentile=nearest-rank"
   echo "calibration=$calibration frequency_controller=${GROUP_PMP_SIGN_REQUEST_DVFS:-off}"
   echo "preplay_prediction_deadlines_ms=$predict_limits"
+  echo "sync_model=$sync_model"
   [ "$calibration" = off ] || echo 'calibration_driver_flags=N/Y/Y'
   for lane in 0 1 2; do
     count=$reserves
@@ -169,6 +192,14 @@ if [ "${SIGN_SERVICE_DRY_RUN:-0}" = 1 ]; then
 fi
 grep -aq 'common-energy-sched-v2' ./group-pmp-test-runner || { echo 'Deploy rebuilt common energy v2 scheduler runner and SM boot firmware' >&2; exit 1; }
 grep -aq 'sign-response-slo-v2' ./group-pmp-test-runner || { echo 'Deploy rebuilt configurable-response-SLO signing runner for all comparison groups' >&2; exit 1; }
+grep -aq 'sign-sync-per-worker-v1-20261208' ./group-pmp-test-runner || {
+  echo 'Deploy rebuilt per-worker Sync runner, Master and Worker together (protocol v2)' >&2; exit 1;
+}
+if [ -n "$sync_model" ] || [ "$profile" = phase-200-1200-200 ]; then
+  grep -aq 'sign-sync-dvfs-model-v1-20261209' ./group-pmp-test-runner || {
+    echo 'Deploy the 20261209 Sync model/continuous-phase Host runner' >&2; exit 1;
+  }
+fi
 if [ "$calibration" != off ]; then
   grep -aq 'keystone-fixed-calibration-v1' ./group-pmp-test-runner || { echo 'Rebuild/deploy fixed calibration runner' >&2; exit 1; }
 fi
@@ -205,6 +236,12 @@ done
 grep -aq 'keystone-transit-bench-v2' ./group-pmp-test-runner || { echo 'Rebuild/deploy the v2 signing runner' >&2; exit 1; }
 mkdir -p "$root"
 run=$(mktemp -d "$root/sign-$(date +%Y%m%d-%H%M%S).XXXXXXXX")
+if [ -n "$sync_model" ]; then
+  [ -r "$sync_model" ] || { echo 'Missing frozen Sync model' >&2; exit 1; }
+  cp "$sync_model" "$run/sync-model.csv"
+  export GROUP_PMP_SIGN_SYNC_MODEL=$run/sync-model.csv
+  sha256sum "$run/sync-model.csv" > "$run/sync-model.sha256"
+fi
 lock=${GROUP_PMP_RUN_LOCK_DIR:-/tmp/keystone-group-pmp-p10.lock}
 mkdir "$lock" 2>/dev/null || { echo 'Another benchmark or stale lock exists; inspect it before retrying' >&2; exit 1; }
 printf '%s\n' "$$" > "$lock/pid"
@@ -295,6 +332,7 @@ while [ "$round" -le "$rounds" ]; do
   phase=round-$round
   sleep "$gap"
   snapshot "r$round-before"
+  if [ -n "$sync_model" ]; then sha256sum -c "$run/sync-model.sha256" > "$run/r$round-model-check.log"; fi
   if [ -n "$predict_limits" ]; then
     phase=prediction-round-$round
     sha256sum -c "$run/artifacts.sha256" > "$run/r$round-artifact-check.log"
@@ -315,6 +353,7 @@ while [ "$round" -le "$rounds" ]; do
     exit 1
   fi
   snapshot "r$round-after"
+  if [ -n "$sync_model" ]; then sha256sum -c "$run/sync-model.sha256" >> "$run/r$round-model-check.log"; fi
   if [ -n "$predict_limits" ]; then
     sha256sum -c "$run/r$round-predictions.sha256" > "$run/r$round-prediction-check.log"
     sha256sum -c "$run/artifacts.sha256" >> "$run/r$round-artifact-check.log"

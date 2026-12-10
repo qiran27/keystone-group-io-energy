@@ -5,7 +5,7 @@
 
 struct queued_sign { struct sign_request request; uint64_t accepted_tick; };
 struct sign_slot {
-  uint64_t batch, active, stopped;
+  uint64_t batch, active, stopped, awaiting_receipt;
   struct sign_packet sent;
 };
 static struct queued_sign queue[SIGN_QUEUE];
@@ -16,6 +16,7 @@ struct prepared_sign { uint64_t active,epoch,stamp,home_collected; struct sign_r
 static struct prepared_sign prepared[3][KEYSTONE_RESERVE_MAX];
 static struct sign_pool_stats pool_stats;
 static uint64_t schedule_enabled, immediate_offers, early_reaped, home_budget_deferrals;
+static int sync_trace;
 enum { RESERVE_FULL, RESERVE_OFFER_ONE, RESERVE_REAP_ONLY, RESERVE_OFFER_ALL };
 
 static int schedule_command(uintptr_t op) {
@@ -54,7 +55,9 @@ static int service_reserves(uint64_t setting,uint64_t workers,uint64_t first,
     if (memcmp(p,expected,offsetof(struct sign_packet,response)) ||
         p->response.id!=io.seq || p->response.worker!=expected->worker || p->response.key_version!=1 ||
         p->response.status || p->response.accepted_tick!=expected->response.accepted_tick ||
-        p->response.dispatch_tick!=expected->response.dispatch_tick || !returned.home_finish ||
+        p->response.dispatch_tick!=expected->response.dispatch_tick ||
+        p->response.dispatch_exchange!=expected->response.dispatch_exchange ||
+        p->response.previous_id!=expected->response.previous_id || !returned.home_finish ||
         p->response.start_tick<returned.home_finish || p->response.finish_tick<p->response.start_tick) return -1;
     p->response.complete_tick=group_pmp_rdtime();
     outgoing.responses[outgoing.count++]=p->response; ++*completed;
@@ -85,6 +88,7 @@ static int service_reserves(uint64_t setting,uint64_t workers,uint64_t first,
     p->response.id=p->request.id; p->response.worker=w; p->response.key_version=1;
     p->response.accepted_tick=queue[*head%SIGN_QUEUE].accepted_tick;
     p->response.dispatch_tick=group_pmp_rdtime();
+    p->response.dispatch_exchange=outgoing.exchange;
     struct keystone_reserve_io io={0};
     io.op=KEYSTONE_RESERVE_OFFER; io.lane=lane; io.rank=w/3; io.index=j; io.count=k;
     io.size=sizeof(s->value); io.home_batch=p->batch; io.seq=p->request.id;
@@ -100,10 +104,19 @@ static int service_reserves(uint64_t setting,uint64_t workers,uint64_t first,
   return 0;
 }
 
+static void sync_output_trace(uint64_t stage) {
+  if (!sync_trace || !outgoing.count) return;
+  uint64_t tick=group_pmp_rdtime();
+  for (uint64_t i=0;i<outgoing.count;++i)
+    sign_diag_record(stage,outgoing.responses[i].id,outgoing.exchange,tick);
+}
+
 static int exchange(void) {
   uint64_t payload = UINT64_C(0x4f43414c4c424c4b), ack = 0;
+  sync_output_trace(SD_SYNC_OUTPUT_BEGIN);
   if (copy_to_shared_utm(SIGN_OUTPUT_OFFSET, &outgoing, sizeof(outgoing))) return -1;
   __sync_synchronize();
+  sync_output_trace(SD_SYNC_OCALL_BEGIN);
   if (ocall(1, &payload, sizeof(payload), &ack, sizeof(ack)) ||
       ack != UINT64_C(0x47504d504f43414c)) return -1;
   return 0;
@@ -124,6 +137,11 @@ static int sign_master_run(void) {
   if (schedule_enabled && schedule_command(KEYSTONE_RESERVE_SCHED_ENABLE)) return 17;
   memset(&pool_stats,0,sizeof(pool_stats)); pool_stats.magic=SIGN_POOL_MAGIC; pool_stats.k=config.reserves;
   outgoing.magic = SIGN_MAGIC; outgoing.version = SIGN_VERSION; outgoing.credits = SIGN_BATCH;
+  sync_trace=config.per_worker_sync && sd_config.every;
+  if (sync_trace) {
+    const uint64_t marker=SIGN_SYNC_TRACE_MAGIC;
+    if (copy_to_shared_utm(SIGN_SYNC_TRACE_MARKER_OFFSET,&marker,sizeof(marker))) return 18;
+  }
   for (;;) {
     uint64_t start;
     const uint64_t sweep_start = cursor;
@@ -136,6 +154,17 @@ static int sign_master_run(void) {
         incoming.magic != SIGN_MAGIC || incoming.version != SIGN_VERSION ||
         incoming.exchange != outgoing.exchange || incoming.count > outgoing.credits ||
         incoming.count > SIGN_BATCH || incoming.count > config.requests - outgoing.accepted) return 3;
+    /* A matching mailbox reply follows Host consumption of this output. This
+     * releases only responses we actually published, not Host-selected slots. */
+    if (config.per_worker_sync) {
+      uint64_t acknowledged = outgoing.completed;
+      if (outgoing.accepted < acknowledged ||
+          outgoing.accepted - acknowledged > config.workers ||
+          incoming.count > config.workers - (outgoing.accepted - acknowledged)) return 3;
+      sync_output_trace(SD_SYNC_RECEIPT_ACK);
+      for (uint64_t i=0; i<outgoing.count; ++i)
+        slots[outgoing.responses[i].worker].awaiting_receipt=0;
+    }
     for (uint64_t i = 0; i < incoming.count; ++i) {
       if (!sign_request_valid(&incoming.requests[i], outgoing.accepted + 1)) return 4;
       queue[tail % SIGN_QUEUE].request = incoming.requests[i];
@@ -182,7 +211,9 @@ static int sign_master_run(void) {
             packet.response.id != slot->sent.response.id || packet.response.worker != worker ||
             packet.response.key_version != 1 || packet.response.status ||
             packet.response.accepted_tick != slot->sent.response.accepted_tick ||
-            packet.response.dispatch_tick != slot->sent.response.dispatch_tick) return 9;
+            packet.response.dispatch_tick != slot->sent.response.dispatch_tick ||
+            packet.response.dispatch_exchange != slot->sent.response.dispatch_exchange ||
+            packet.response.previous_id != slot->sent.response.previous_id) return 9;
         cmd.operation = KEYSTONE_YXSTM_SLOT_MASTER_AGGREGATE_COMPLETE;
         if (group_pmp_yxstm_slot_command(&cmd) || cmd.state != YXSTM_SLOT_FREE) return 10;
         sign_diag_record(SD_HOME_COLLECT_RETURN,packet.request.id,packet.batch,0);
@@ -196,12 +227,14 @@ static int sign_master_run(void) {
               s->home_collected=packet.response.complete_tick;
           }
           outgoing.responses[outgoing.count++] = packet.response;
+          slot->awaiting_receipt = config.per_worker_sync;
           ++completed;
         }
         outgoing.aggregate_ticks += group_pmp_rdtime() - start;
         if (group_pmp_yxstm_query_slot_info(&info, lane, rank)) return 11;
       }
-      if (!slot->active && !slot->stopped && (head < tail || completed == config.requests)) {
+      if (!slot->active && !slot->stopped && !slot->awaiting_receipt &&
+          (head < tail || completed == config.requests)) {
         start = group_pmp_rdtime();
         if (info.state != YXSTM_SLOT_FREE) return 12;
         memset(&packet, 0, sizeof(packet));
@@ -216,6 +249,8 @@ static int sign_master_run(void) {
         } else packet.request.id = config.requests + worker + 1;
         packet.response.id = packet.request.id; packet.response.worker = worker;
         packet.response.key_version = 1; packet.response.dispatch_tick = group_pmp_rdtime();
+        packet.response.dispatch_exchange = outgoing.exchange;
+        if (config.per_worker_sync) packet.response.previous_id = slot->sent.request.id;
         sign_diag_record(SD_HOME_DISPATCH_BEGIN,packet.request.id,packet.batch,packet.response.dispatch_tick);
         memset(&cmd, 0, sizeof(cmd));
         cmd.operation = KEYSTONE_YXSTM_SLOT_MASTER_DISPATCH_ACQUIRE;

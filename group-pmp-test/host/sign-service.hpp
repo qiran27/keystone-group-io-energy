@@ -3,6 +3,7 @@
 #include "../signing/protocol.h"
 #include "../signing/crypto.h"
 #include "../signing/admission.h"
+#include "../signing/sync-audit.h"
 #include "../signing/request-slo-dvfs.h"
 #include "sign-dvfs.hpp"
 #include "sign-prediction.hpp"
@@ -33,7 +34,13 @@ static int run_sign_prediction(int argc,char** argv) {
     std::cerr<<"usage: --sign-predict workers requests interval-us burst bytes D-ms percentile W-ms round-prefix"<<std::endl;
     return 2;
   }
-  return sign_write_prediction(argv[10],requests,interval,burst,bytes,workers,deadline,percentile,window) ? 0 : 1;
+  const char* model_mode=std::getenv("GROUP_PMP_SIGN_PREDICTION_MODE");
+  const bool sync=model_mode && !std::strcmp(model_mode,"sync");
+  const char* profile=std::getenv("GROUP_PMP_SIGN_PREDICTION_PROFILE");
+  try {
+    return sign_write_prediction(argv[10],requests,interval,burst,bytes,workers,deadline,percentile,window,
+        sync,std::getenv("GROUP_PMP_SIGN_SYNC_MODEL"),profile ? profile : "constant") ? 0 : 1;
+  } catch(const std::exception& e) { std::cerr<<"[sign-predict] "<<e.what()<<std::endl; return 2; }
 }
 
 static int run_sign_service(int argc, char** argv) {
@@ -54,7 +61,8 @@ static int run_sign_service(int argc, char** argv) {
   if (diagnostic_env && (!parse_csv_u64(diagnostic_env,&diagnostic_every) || diagnostic_every>100000)) return 2;
   const char *pool_env=std::getenv("GROUP_PMP_SIGN_RESERVES");
   const bool high_load = argc == 10 && !std::strcmp(argv[9], "phase-750-1000-750");
-  const bool phased = high_load || (argc == 10 && !std::strcmp(argv[9], "low-high-low"));
+  const bool sync_phase = argc == 10 && !std::strcmp(argv[9], "phase-200-1200-200");
+  const bool phased = sync_phase || high_load || (argc == 10 && !std::strcmp(argv[9], "low-high-low"));
   if ((argc != 8 && argc != 9 && !phased) ||
       (argc >= 9 && !sign_parse_mode(argv[8], &mode)) ||
       (pool_env && (!parse_csv_u64(pool_env,&reserves) || reserves>SIGN_RESERVES_AUTO)) ||
@@ -64,14 +72,15 @@ static int run_sign_service(int argc, char** argv) {
       !parse_csv_u64(argv[4], &interval) || interval > 60000000 ||
       !parse_csv_u64(argv[5], &burst) || !burst || burst > SIGN_MAX_REQUESTS ||
       !parse_csv_u64(argv[6], &bytes) || bytes > SIGN_INPUT_MAX || !argv[7][0] ||
-      (phased && (requests != (high_load ? 50000u : 16000u) ||
+      (phased && (requests != (sync_phase ? 18000u : high_load ? 50000u : 16000u) ||
                   interval != (high_load ? 13333u : 50000u) || burst != 10)) ||
       sign_arrival_ns(requests, interval, burst) > UINT64_C(3000000000000)) {
     std::cerr << "usage: --sign-service workers:1..9 requests:1..100000 interval-us:0..60000000"
-                 " burst:1..100000 input-bytes:0..1024 output-prefix [async|sync [low-high-low|phase-750-1000-750]] (schedule <=3000s)" << std::endl;
+                 " burst:1..100000 input-bytes:0..1024 output-prefix [async|sync|sync-wave [low-high-low|phase-750-1000-750|phase-200-1200-200]] (schedule <=3000s)" << std::endl;
     return 2;
   }
   auto arrival = [&](uint64_t id) {
+    if (sync_phase) return sign_200_1200_200_ns(id);
     if (high_load) return sign_750_1000_750_ns(id);
     return phased ? sign_low_high_low_ns(id) : sign_arrival_ns(id, interval, burst);
   };
@@ -91,8 +100,11 @@ static int run_sign_service(int argc, char** argv) {
       (unsigned long long)workers, (unsigned long long)requests,
       (unsigned long long)interval, (unsigned long long)burst, (unsigned long long)bytes);
   std::fprintf(meta, "mode=%s\nsubmission_policy=%s\n",
-      mode == SIGN_MODE_SYNC ? "sync" : "async",
-      mode == SIGN_MODE_SYNC ? "blocking-worker-wave" : "credit-pipeline");
+      sign_mode_name(mode), sign_submission_policy(mode));
+  std::fprintf(meta,"sync_revision=%s\nsign_protocol_version=%u\n"
+      "response_handoff_evidence=mailbox-exchange-order\n",SIGN_SYNC_REVISION,SIGN_VERSION);
+  std::fprintf(meta,"sync_dvfs_support=%s\n",SIGN_SYNC_DVFS_REVISION);
+  std::fprintf(meta,"sync_audit_revision=%s\n",SIGN_SYNC_AUDIT_REVISION);
   std::fprintf(meta,"round_id=%s\ninput_sequence_id=%s\n",prefix.c_str(),
       sign_sequence_id(requests,interval,burst,bytes,phased?argv[9]:"constant").c_str());
   std::fprintf(meta,"slo_revision=sign-response-slo-v2\nslo_deadline_ns=%llu\n"
@@ -101,8 +113,9 @@ static int run_sign_service(int argc, char** argv) {
       "slo_evaluation=post-service-all-requests\n",
       (unsigned long long)(deadline_ms*1000000),percentile/100.0,
       (unsigned long long)percentile,(unsigned long long)window_ms);
-  if (phased) std::fprintf(meta, "arrival_profile=%s\nphase_seconds=20,20,20\nphase_rates_rps=%s\n",
-                           argv[9], high_load ? "750,1000,750" : "200,400,200");
+  if (phased) std::fprintf(meta, "arrival_profile=%s\nphase_seconds=%s\nphase_rates_rps=%s\n",
+      argv[9],sync_phase ? "15,10,15" : "20,20,20",
+      sync_phase ? "200,1200,200" : high_load ? "750,1000,750" : "200,400,200");
   std::fflush(meta);
   std::fprintf(meta,"reserve_config=sign-reserve-auto-v1\nreserve_policy=%s\n",
                reserves==SIGN_RESERVES_AUTO ? "per-lane-workers" : "explicit");
@@ -119,8 +132,7 @@ static int run_sign_service(int argc, char** argv) {
       KEYSTONE_GROUP_EVENT_MASK(KEYSTONE_GROUP_EVENT_OCALL) |
       KEYSTONE_GROUP_EVENT_MASK(KEYSTONE_GROUP_EVENT_WATCHDOG) |
       KEYSTONE_GROUP_EVENT_MASK(KEYSTONE_GROUP_EVENT_HEARTBEAT);
-  struct sample { sign_response response; uint64_t submitted_ns, received_ns; };
-  std::vector<sample> samples(requests);
+  std::vector<SignSample> samples(requests);
   std::vector<EnclaveInstance> enclaves;
   std::set<uint64_t> worker_exits;
   Keystone::KeystoneDevice device;
@@ -129,6 +141,7 @@ static int run_sign_service(int argc, char** argv) {
   keystone_group_perf_snapshot perf = {};
   sign_output output = {};
   sign_diag_clock diag_begin={},diag_end={};
+  SignSyncHandoffTrace sync_trace(mode==SIGN_MODE_SYNC ? diagnostic_every : 0,requests);
   std::fprintf(meta,"wait_diagnostics=%s\nwait_diagnostic_every=%llu\n",
       diagnostic_every ? SIGN_DIAG_REVISION : "off",(unsigned long long)diagnostic_every);
   if (diagnostic_every) std::fprintf(meta,"diagnostic_only=1\nenergy_comparison_eligible=0\n"
@@ -145,6 +158,7 @@ static int run_sign_service(int argc, char** argv) {
   uint64_t event_batch_generation=0, event_batch_calls=0, event_batch_records=0;
   uint64_t event_batch_empty=0, event_batch_max=0;
   sign_slo_dvfs controller;
+  SignSyncModel sync_model;
   SignDeadlineCohorts cohorts;
   SignServicePolicy policy;
   controller.settings(deadline_ms,percentile,window_ms);
@@ -295,10 +309,10 @@ static int run_sign_service(int argc, char** argv) {
   };
   try {
     if (PowerCalibration::requested()) {
-      if (algo || diagnostic_every || mode!=SIGN_MODE_ASYNC ||
+      if (algo || diagnostic_every || mode==SIGN_MODE_SYNC_WAVE ||
           (!PowerCalibration::conditional_requested() &&
-           (workers!=3 || (reserves!=1 && reserves!=SIGN_RESERVES_AUTO))))
-        throw std::runtime_error("fixed calibration requires Async K1/three Workers; conditional calibration permits 1..9 Workers");
+           (workers!=3 || (mode==SIGN_MODE_ASYNC && reserves!=1 && reserves!=SIGN_RESERVES_AUTO))))
+        throw std::runtime_error("fixed calibration requires three Workers, Async K1 or per-worker Sync K0");
       calibration.init(prefix,"requests",requests,workers);
     }
     if (diagnostic_every) {
@@ -312,8 +326,12 @@ static int run_sign_service(int argc, char** argv) {
         "enclave_scheduler=%s\nscheduler_fixed_slice_us=0\n",KEYSTONE_COMMON_ENERGY_SCHED_MARKER);
     if (algo_env && !algo) throw std::runtime_error("unknown signing energy controller");
     if (algo) {
-      if (mode != SIGN_MODE_ASYNC || !controller.configure(static_cast<unsigned>(workers)))
+      if (mode == SIGN_MODE_SYNC_WAVE || !controller.configure(static_cast<unsigned>(workers)))
         throw std::runtime_error("invalid request-DVFS topology");
+      if(mode==SIGN_MODE_SYNC) {
+        sync_model.load(std::getenv("GROUP_PMP_SIGN_SYNC_MODEL"));
+        sync_model.apply(controller,workers,bytes,burst,percentile,window_ms,requests);
+      }
       unsigned reserve_signature=0;
       for (unsigned lane=0;lane<3;++lane)
         reserve_signature|=static_cast<unsigned>(sign_lane_reserves(reserves,workers,lane))<<(2*lane);
@@ -344,13 +362,16 @@ static int run_sign_service(int argc, char** argv) {
           "dvfs_curve_model=%s\ndvfs_curve_source_sha256=%s\ndvfs_curve_points=%llu\n"
           "dvfs_curve_reference_requests=%llu\ndvfs_curve_window_ms=%u\ndvfs_curve_percentile=%u\n"
           "dvfs_curve_burst=%u\ndvfs_curve_input_bytes=%u\n",
-          EnergyPriors::revision,EnergyPriors::source_sha256,SignCurvePriors::revision,
-          SignCurvePriors::source_sha256,(unsigned long long)controller.curve_table().count,
+          mode==SIGN_MODE_SYNC ? SignSyncModel::revision() : EnergyPriors::revision,
+          mode==SIGN_MODE_SYNC ? sync_model.source_sha256.c_str() : EnergyPriors::source_sha256,
+          mode==SIGN_MODE_SYNC ? SignSyncModel::revision() : SignCurvePriors::revision,
+          mode==SIGN_MODE_SYNC ? sync_model.source_sha256.c_str() : SignCurvePriors::source_sha256,
+          (unsigned long long)controller.curve_table().count,
           (unsigned long long)controller.curve_table().reference_requests,
           controller.curve_table().window_ms,controller.curve_table().percentile,
           controller.curve_table().burst,controller.curve_table().bytes);
       std::fprintf(meta,"dvfs_reference_workers=3\ndvfs_reference_lanes=3\n"
-          "dvfs_reference_reserves_per_lane=1\ndvfs_reference_transferred=%u\n"
+          "dvfs_reference_reserves_per_lane=%u\ndvfs_reference_transferred=%u\n"
           "dvfs_workers=%u\ndvfs_active_lanes=%u\ndvfs_max_workers_per_lane=%u\n"
           "dvfs_runtime_reserve_signature=%u\ndvfs_capacity_seed=unscaled-three-worker-reference\n"
           "dvfs_curve_scope=reference-estimate-not-target-certification\n"
@@ -361,7 +382,7 @@ static int run_sign_service(int argc, char** argv) {
           "4:deadline-raise;5:no-feasible;6:drain-hold;7:idle-hold;8:missing;"
           "9:out-of-range;10:context-mismatch;11:energy-confirm;12:regime-gap;13:capacity-saturated;"
           "14:startup-model;15:startup-no-rate\n",
-          controller.reference_topology_matched() ? 0u : 1u,controller.workers,controller.lanes,
+          mode==SIGN_MODE_SYNC ? 0u : 1u,controller.reference_topology_matched() ? 0u : 1u,controller.workers,controller.lanes,
           controller.max_per_lane,reserve_signature);
       std::cout << "[sign] controller=sign-paper-response-energy-v2 curves="
                 << controller.curve_table().count << " revision=" << sign_slo_dvfs::revision()
@@ -386,7 +407,8 @@ static int run_sign_service(int argc, char** argv) {
     uint8_t* utm = static_cast<uint8_t*>(enclaves[0].enclave->getSharedBuffer());
     if (!utm || enclaves[0].enclave->getSharedBufferSize() < SIGN_UTM_BYTES)
       throw std::runtime_error("Master UTM size");
-    sign_config cfg = {SIGN_MAGIC, SIGN_VERSION, workers, requests, reserves};
+    sign_config cfg = {SIGN_MAGIC, SIGN_VERSION, workers, requests, reserves,
+                      mode==SIGN_MODE_SYNC ? 1u : 0u};
     const sign_schedule_config sched_cfg = {SIGN_SCHEDULE_MAGIC,scheduled ? 1u : 0u};
     std::memcpy(utm+SIGN_SCHEDULE_CONFIG_OFFSET,&sched_cfg,sizeof(sched_cfg));
     std::memset(utm+SIGN_SCHEDULE_STATS_OFFSET,0,sizeof(sign_schedule_stats));
@@ -468,6 +490,7 @@ static int run_sign_service(int argc, char** argv) {
       if (!began) {
         if (diagnostic_every) {
           sign_diag_check(enclaves[0],diagnostic_every,false);
+          sync_trace.check_master(utm);
           diag_begin=sign_diag_clock_read();
         }
         if (scheduled) {
@@ -510,9 +533,11 @@ static int run_sign_service(int argc, char** argv) {
             r.dispatch_tick > r.start_tick || r.start_tick > r.finish_tick || r.finish_tick > r.complete_tick)
           throw std::runtime_error("duplicate/invalid result or timestamp order");
         auto& s = samples[r.id - 1];
-        s.response = r; s.received_ns = monotonic_raw_ns() - began; ++received;
+        s.response = r; s.received_ns = monotonic_raw_ns() - began;
+        s.receipt_exchange = output.exchange; ++received;
         if (received == requests) ended = began + s.received_ns;
       }
+      sync_trace.record(SD_SYNC_HOST_RECEIPT,output);
       if (algo && output.count)
         observe_progress(samples[output.responses[output.count-1].id-1].received_ns);
       if (!ended || output.count) sample_energy_state(ended ? ended-began : monotonic_raw_ns()-began,ended!=0);
@@ -537,7 +562,9 @@ static int run_sign_service(int argc, char** argv) {
           sign_make_request(&input.requests[input.count++], sent + 1, bytes);
           ++sent;
         }
-        if (input.count) break;
+        // Return receipt ownership even without another arrival. In particular,
+        // the last results must release homes so Master can publish STOP.
+        if (input.count || sign_receipt_ack_pending(mode,output.count)) break;
         uint64_t ms = 1000;
         if (sent < requests && budget) {
           const uint64_t next = arrival(sent + 1);
@@ -561,13 +588,16 @@ static int run_sign_service(int argc, char** argv) {
       if (input.count) ++submission_exchanges;
       peak_outstanding = std::max(peak_outstanding, sent - received);
       const uint64_t published = monotonic_raw_ns() - began;
+      sync_trace.record(SD_SYNC_HOST_INPUT,output);
       for (uint64_t i = 0; i < input.count; ++i) {
         const uint64_t id = input.requests[i].id;
         samples[id - 1].submitted_ns = published;
         max_lateness = std::max(max_lateness, published - arrival(id));
       }
+      sync_trace.record(SD_SYNC_RESUME_BEGIN,output);
       if (!dispatch_and_resume_group_ocall(device, kDefaultGroupId, sm_hart_id_for_cpu(0),
               eid, value, &enclaves, "sign-master", true)) throw std::runtime_error("resume Master");
+      sync_trace.record(SD_SYNC_RESUME_END,output);
     }
     while (worker_exits.size() != workers) {
       wait_event(1000);
@@ -592,6 +622,7 @@ static int run_sign_service(int argc, char** argv) {
     if (diagnostic_every) {
       diag_end=sign_diag_clock_read();
       sign_diag_dump(prefix,enclaves,diagnostic_every,diag_begin,diag_end);
+      sync_trace.dump(prefix,meta);
     }
     if (scheduled) {
       sign_schedule_stats stats;
@@ -616,7 +647,7 @@ static int run_sign_service(int argc, char** argv) {
     std::vector<WorkerMeasure> measurements(workers);
     std::fprintf(csv, "schema,id,worker,key_version,scheduled_ns,submitted_ns,received_ns,latency_ns,"
         "arrival_lateness_ns,accepted_tick,dispatch_tick,sign_start_tick,sign_finish_tick,complete_tick,"
-        "timebase_hz,verified,public_key_hex,signature_raw_rs_hex\n");
+        "timebase_hz,verified,public_key_hex,signature_raw_rs_hex,dispatch_exchange,receipt_exchange,previous_id\n");
     std::vector<uint64_t> latencies;
     bool verified = true;
     for (uint64_t i = 0; i < requests; ++i) {
@@ -636,14 +667,16 @@ static int run_sign_service(int argc, char** argv) {
       uint64_t scheduled = arrival(i + 1);
       uint64_t latency = s.received_ns - scheduled;
       latencies.push_back(latency);
-      std::fprintf(csv, "1,%llu,%llu,1,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%s,%s\n",
+      std::fprintf(csv, "1,%llu,%llu,1,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%s,%s,%llu,%llu,%llu\n",
           (unsigned long long)r.id, (unsigned long long)r.worker, (unsigned long long)scheduled,
           (unsigned long long)s.submitted_ns, (unsigned long long)s.received_ns,
           (unsigned long long)latency, (unsigned long long)(s.submitted_ns - scheduled),
           (unsigned long long)r.accepted_tick, (unsigned long long)r.dispatch_tick,
           (unsigned long long)r.start_tick, (unsigned long long)r.finish_tick,
           (unsigned long long)r.complete_tick, (unsigned long long)hz, valid ? 1U : 0U,
-          sign_hex(r.public_key, 64).c_str(), sign_hex(r.signature, 64).c_str());
+          sign_hex(r.public_key, 64).c_str(), sign_hex(r.signature, 64).c_str(),
+          (unsigned long long)r.dispatch_exchange,(unsigned long long)s.receipt_exchange,
+          (unsigned long long)r.previous_id);
     }
     std::sort(latencies.begin(), latencies.end());
     const uint64_t on_time=static_cast<uint64_t>(std::upper_bound(latencies.begin(),latencies.end(),
@@ -679,6 +712,28 @@ static int run_sign_service(int argc, char** argv) {
         (unsigned long long)perf.context_switch_count,
         (unsigned long long)perf.lane_wait_block_count, (unsigned long long)perf.lane_wait_wake_count);
     if (!verified) throw std::runtime_error("signature verification/key consistency failure");
+    if (mode==SIGN_MODE_SYNC) {
+      const auto audit=sign_audit_sync(samples,static_cast<unsigned>(workers));
+      if (peak_outstanding>workers) throw std::runtime_error("Sync Host outstanding limit exceeded");
+      std::fprintf(meta,"sync_invariants_pass=1\nsync_worker_peak_outstanding=1\n"
+          "sync_dispatched_peak=%llu\nsync_refills=%llu\nsync_independent_refill_observed=%u\n"
+          "sync_prior_exchange_refills=%llu\nsync_original_wave_refills=%llu\n",
+          (unsigned long long)audit.peak,(unsigned long long)audit.refills,audit.witness_d ? 1u : 0u,
+          (unsigned long long)audit.prior_exchange_refills,(unsigned long long)audit.original_wave_refills);
+      std::cout<<"[sign-sync-proof] all="<<requests<<" verified; per_worker_max=1 global_max="
+               <<peak_outstanding<<" refills="<<audit.refills<<std::endl;
+      if (audit.witness_d) {
+        const auto& a=samples[audit.witness_a-1]; const auto& d=samples[audit.witness_d-1];
+        const auto& b=samples[audit.witness_b-1];
+        std::cout<<"[sign-sync-proof] Host received A="<<a.response.id<<" worker="<<a.response.worker
+                 <<" exchange="<<a.receipt_exchange<<"; Master dispatched D="<<d.response.id
+                 <<" same_worker="<<d.response.worker<<" exchange="<<d.response.dispatch_exchange
+                 <<"; B="<<b.response.id<<" worker="<<b.response.worker
+                 <<" same-original-wave (A_dispatch="<<a.response.dispatch_exchange
+                 <<" B_dispatch="<<b.response.dispatch_exchange<<") still outstanding (receipt_exchange="
+                 <<b.receipt_exchange<<")"<<std::endl;
+      } else std::cout<<"[sign-sync-proof] independent-refill witness NOT OBSERVED"<<std::endl;
+    }
     std::fprintf(meta, "peak_outstanding=%llu\nsubmission_exchanges=%llu\n",
         (unsigned long long)peak_outstanding, (unsigned long long)submission_exchanges);
     sign_pool_stats pool = {};

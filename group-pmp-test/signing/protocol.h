@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define SIGN_MAGIC UINT64_C(0x5349474e53525631)
-#define SIGN_VERSION 1
+#define SIGN_VERSION 2
 #define SIGN_MAX_WORKERS 9
 #define SIGN_BATCH 9
 #define SIGN_QUEUE 64
@@ -36,7 +36,7 @@ struct sign_schedule_stats {
 static inline uint64_t sign_lane_reserves(uint64_t setting, uint64_t workers, uint64_t lane) {
   return setting == SIGN_RESERVES_AUTO ? (workers + 2 - lane) / 3 : setting;
 }
-struct sign_config { uint64_t magic, version, workers, requests, reserves; };
+struct sign_config { uint64_t magic, version, workers, requests, reserves, per_worker_sync; };
 struct sign_pool_stats {
   uint64_t magic, k, offers, results, overlap, late_offers;
   uint64_t during_home_sign, started_before_home_collected;
@@ -53,6 +53,7 @@ struct sign_input {
 struct sign_response {
   uint64_t id, worker, key_version, status;
   uint64_t accepted_tick, dispatch_tick, start_tick, finish_tick, complete_tick;
+  uint64_t dispatch_exchange, previous_id;
   uint8_t public_key[64], signature[64];
 };
 struct sign_output {
@@ -72,7 +73,8 @@ typedef char sign_output_must_fit[(SIGN_OUTPUT_OFFSET + sizeof(struct sign_outpu
 static inline int sign_config_valid(const struct sign_config* c) {
   return c->magic == SIGN_MAGIC && c->version == SIGN_VERSION &&
       c->workers >= 1 && c->workers <= SIGN_MAX_WORKERS &&
-      c->requests >= 1 && c->requests <= SIGN_MAX_REQUESTS;
+      c->requests >= 1 && c->requests <= SIGN_MAX_REQUESTS &&
+      c->per_worker_sync <= 1 && (!c->per_worker_sync || !c->reserves);
 }
 /* A public BENCHMARK admission policy, not client authentication. No Host
  * identity or scheduling hint grants authority over a production key. */

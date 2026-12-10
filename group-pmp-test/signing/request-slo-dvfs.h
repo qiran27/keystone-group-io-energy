@@ -70,6 +70,7 @@ struct sign_slo_dvfs : sign_energy_dvfs {
   unsigned startup_reason=startup_no_rate,startup_feasible_mask=0;
   double startup_rate=0;
   bool initialized=false;
+  bool sync_reference=false;
   unsigned window_ms=200, percentile=95;
   uint64_t deadline_ns=UINT64_C(100000000), due_window=0, late_window=0, window_ns=0;
   double completion_rps=0, late_ratio=-1, oldest_ms=0;
@@ -97,7 +98,8 @@ struct sign_slo_dvfs : sign_energy_dvfs {
     input_bytes=bytes; request_burst=burst; reserve_signature=reserves;
   }
   bool reference_topology_matched() const {
-    return workers==3 && lanes==3 && max_per_lane==1 && reserve_signature==reference_reserves;
+    return workers==3 && lanes==3 && max_per_lane==1 &&
+           reserve_signature==(sync_reference ? 0u : static_cast<unsigned>(reference_reserves));
   }
   void curve_table(const SignCurves::Table& value) { table=value; }
   const SignCurves::Table& curve_table() const { return table; }
