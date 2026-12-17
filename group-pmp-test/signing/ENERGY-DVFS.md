@@ -1,24 +1,29 @@
 # Calibrated Shared-Domain Energy Control
 
-Current revision: corrected frozen v2, 2026-12-05.
-Required binary revision: `sign-v2-preplay-startup-20261205`.
+Current revision: measured interpolation only, 2026-12-11.
+Required binary revision: `sign-v2-interpolation-only-20261211`.
 Policy/trace names remain `sign-paper-response-energy-v2` / `sign-paper-curves-v2`.
 
 ## Current Frozen Signing Controller
 
-The former v2 freeze is replaced, not selectable as another active version.
-Four frozen capacities and the 16 measured response/power/time points are
-unchanged. Same request bytes, burst, percentile and observation window must
-match; runtime topology uses the unscaled three-Worker reference.
+The former extrapolating v2 is superseded. Local ECDSA replay now uses
+`sign-local-async-grid-20261214`: 100..2000 step 100 with actual rounded
+periods, 80 measured combinations, 29 below frozen capacity. 250 rps is
+held out. Model P95 uses scheduled arrival through Host receipt. The local
+matrix also records Master acceptance through Host receipt separately using
+rdtime; this second clock is not fitted from the historical requests.
+Local calibration is NEVER used by the HTTP algorithm path.
+HTTP requires a newly measured --network-model with100..2000 step100 anchors,
+four OPPs, >=3 rounds each and independent saturated capacity evidence. See
+../network/README.md for complete two-machine commands and trust limitations.
+Same request bytes, burst, percentile, window and reference work must match;
+runtime topology uses the unscaled three-Worker reference.
 
-Inside stable coverage, use exact points or linear interpolation. Outside
-coverage, use the nearest two distinct stable endpoint points, excluding all
-anchors at or above the candidate's capacity. Extrapolate response quantile
-and mean power with nonnegative endpoint slopes. Reconstruct reference duration
-as input span plus a nonnegative extrapolated final-drain residual; never extend
-the decreasing total-time secant until it becomes zero/negative. Estimates are
-logged as measured, interpolated, extrapolated-low or extrapolated-high with
-their anchor rates; they are NOT new empirical calibration points.
+Inside stable coverage, use exact points or linear interpolation of response
+quantile, mean power and whole-window duration. No endpoint extrapolation or
+drain residual inference remains. Exclude anchors at/above measured capacity.
+Missing stable brackets are unsupported, even within the planned grid. Legacy
+extrapolation CSV enum values remain readable but are not produced by new code.
 
 For lambda < capacity and predicted quantile <= D, minimize predicted Pbar*T.
 All-capacity saturation selects the fastest OPP best effort and records
@@ -34,9 +39,10 @@ estimation, deadline-cohort protection, two-decision confirmation for energy-onl
 changes, and idle/drain holds remain. A read-only --sign-predict entry saves
 per-round forecasts before replay; fixed/native policies do not use it to
 control frequency. Its snapshots expose model assumptions and are not measurements.
-No SQLite, SM, driver or common-scheduler changes. Boundary extrapolation is a
-model estimate, not proof of stability, SLO satisfaction or energy savings near
-capacity. Actual response records and external-meter integration decide these.
+No SQLite, SM, driver or common-scheduler changes. Interpolation is not proof
+of stability, SLO satisfaction or savings. Client response records and board
+external-meter integration decide these. Client receipts/watermarks drive HTTP
+feedback; offline client verification is outside the board service window.
 
 The remaining sections describe the superseded 2026-12-02 implementation for
 historical context. Its risk table, online learner and drain selector are NOT

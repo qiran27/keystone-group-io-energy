@@ -746,6 +746,8 @@ sync_sources() {
   cp -v "$SCRIPT_DIR/eapp/"*.h "$target_dir/eapp/"
   mkdir -p "$target_dir/signing"
   cp -v "$SCRIPT_DIR/signing/"*.c "$SCRIPT_DIR/signing/"*.h "$target_dir/signing/"
+  mkdir -p "$target_dir/signing/vendor/cjson"
+  cp -v "$SCRIPT_DIR/signing/vendor/cjson/"* "$target_dir/signing/vendor/cjson/"
   cp -v "$SCRIPT_DIR/sqlite-bench-master/sqlite3.c" \
     "$SCRIPT_DIR/sqlite-bench-master/sqlite3.h" \
     "$SCRIPT_DIR/sqlite-bench-master/keystone_enclave_store.c" \
@@ -794,6 +796,25 @@ sync_sources() {
   cp -v "$PROJECT_ROOT/sdk/include/app/"*.h "$sdk_dir/include/app/"
 }
 
+check_sign_epm_budget() {
+  local dir="$1" role file bytes pages
+  # SDK Enclave.cpp: allow 16 pages for tables, plus sign-service's 1 MiB
+  # free memory. Round each image up independently, as the loader copies it.
+  for role in master worker; do
+    pages=$((16 + 1024 * 1024 / 4096))
+    for file in loader.bin eyrie-rt "group-pmp-sign-$role.eapp_riscv"; do
+      require_file "$dir/$file"
+      bytes=$(stat -c %s "$dir/$file")
+      pages=$((pages + (bytes + 4095) / 4096))
+    done
+    echo_info "sign-$role conservative EPM budget: $pages/512 pages"
+    if [ "$pages" -gt 512 ]; then
+      echo_error "sign-$role exceeds the 2 MiB group slice; refusing to deploy"
+      return 1
+    fi
+  done
+}
+
 build_example() {
   local enclave_build_dir="$1"
   local host_dir="$BUILDROOT_DIR/host"
@@ -840,6 +861,7 @@ build_example() {
 
   echo_info "clean-building $EXAMPLE_NAME"
   cmake --build . --target group-pmp-test --clean-first -- -j"$(nproc)"
+  check_sign_epm_budget "$enclave_build_dir/$EXAMPLE_NAME"
 
   echo_info "building SD/USB file-I/O benchmark with the Buildroot RISC-V compiler"
   RISCV_CC="$(command -v riscv64-buildroot-linux-gnu-gcc)" \
@@ -1280,6 +1302,16 @@ deploy_example() {
   cp -v "$enclave_build_dir/$EXAMPLE_NAME/group-pmp-sign-master.eapp_riscv" "$deploy_dir/"
   cp -v "$enclave_build_dir/$EXAMPLE_NAME/group-pmp-sign-worker.eapp_riscv" "$deploy_dir/"
   cp -v "$SCRIPT_DIR/run-sign-service.sh" "$deploy_dir/"
+  cp -v "$SCRIPT_DIR/run-section43-matrix.sh" "$deploy_dir/"
+  cp -v "$SCRIPT_DIR/run-sign-backlog.sh" "$deploy_dir/"
+  chmod +x "$deploy_dir/run-sign-backlog.sh"
+  cp -v "$SCRIPT_DIR/run-sign-network-calibration.sh" "$SCRIPT_DIR/run-sign-network-client.sh" "$deploy_dir/"
+  mkdir -p "$deploy_dir/network/vendor/h11" "$deploy_dir/network/vendor/h11-0.16.0.dist-info/licenses"
+  cp -v "$SCRIPT_DIR"/network/*.py "$deploy_dir/network/"
+  cp -v "$SCRIPT_DIR/network/README.md" "$deploy_dir/network/"
+  cp -v "$SCRIPT_DIR/network/WEB_EXPERIMENTS.md" "$deploy_dir/network/"
+  cp -v "$SCRIPT_DIR"/network/vendor/h11/*.py "$deploy_dir/network/vendor/h11/"
+  cp -v "$SCRIPT_DIR/network/vendor/h11-0.16.0.dist-info/licenses/LICENSE.txt" "$deploy_dir/network/vendor/h11-0.16.0.dist-info/licenses/"
   cp -v "$SCRIPT_DIR/run-sign-sync-baseline.sh" "$deploy_dir/"
   # Keep the independently measured Sync model when deploy is regenerated.
   if [ -r "$SCRIPT_DIR/sync-model.csv" ]; then
@@ -1287,7 +1319,10 @@ deploy_example() {
     cmp "$SCRIPT_DIR/sync-model.csv" "$deploy_dir/sync-model.csv" || return 1
   fi
   {
-    echo 'source_revision=sign-sync-audit-v2-20261209'
+    echo 'source_revision=sign-http-v1-20261211'
+    echo 'curve_revision=sign-v2-interpolation-only-20261211'
+    echo 'local_sign_grid=sign-local-async-grid-20261214'
+    echo 'sync_revision=sign-sync-audit-v2-20261209'
     echo 'sync_handoff_trace=sign-sync-handoff-trace-v1-20261209'
     printf 'source_commit='
     git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo UNAVAILABLE
@@ -1297,7 +1332,14 @@ deploy_example() {
     (cd "$SCRIPT_DIR" && sha256sum signing/admission.h signing/protocol.h signing/sync-audit.h \
       eapp/group-pmp-sign-master.c eapp/group-pmp-sign-worker.c host/sign-service.hpp \
       host/sign-prediction.hpp host/sign-sync-model.hpp signing/request-slo-dvfs.h \
+      host/sign-dvfs.hpp signing/request-backlog.h run-sign-backlog.sh \
       host/sign-diagnostics.hpp signing/diagnostics-protocol.h \
+      host/sign-network.hpp host/sign-network-model.hpp signing/request-curves.h \
+      signing/measured-sign-curves.h signing/measured-energy-priors.h run-section43-matrix.sh \
+      network/common.py network/client.py network/gateway.py \
+      signing/crypto.c signing/vendor/cjson/cJSON.c signing/vendor/cjson/cJSON.h \
+      run-web-energy-tests.sh network/make-placeholder-models.py \
+      run-sign-network-calibration.sh run-sign-network-client.sh \
       run-sign-service.sh run-sign-sync-baseline.sh run-sign-sync-incremental.sh run-sign-sync-handoff.sh)
   } > "$deploy_dir/sign-source-revision.txt"
   chmod +x "$deploy_dir/run-sign-service.sh"
@@ -1971,6 +2013,7 @@ main() {
   sync_sources "$enclave_build_dir"
   build_example "$enclave_build_dir"
   deploy_example "$enclave_build_dir"
+  sh "$SCRIPT_DIR/package-sign-client.sh"
 
   echo_success "done"
   echo_info "copy or run from: $SCRIPT_DIR/deploy"

@@ -106,12 +106,16 @@ target_compile_definitions(group-pmp-sign-curve PRIVATE uECC_WORD_SIZE=8
 # GCC 12 cannot prove initialization through the vendor's runtime curve size.
 # Keep diagnostics visible; scope this exception to this vendor target only.
 target_compile_options(group-pmp-sign-curve PRIVATE ${GROUP_PMP_AES_COMPILE_OPTIONS} -Wno-error=maybe-uninitialized)
-add_library(group-pmp-sign-crypto STATIC signing/crypto.c SHA-256/sha256.c)
+add_library(group-pmp-sign-crypto STATIC signing/crypto.c SHA-256/sha256.c signing/vendor/cjson/cJSON.c)
 target_compile_options(group-pmp-sign-crypto PRIVATE ${GROUP_PMP_AES_COMPILE_OPTIONS})
 target_link_libraries(group-pmp-sign-crypto PUBLIC group-pmp-sign-curve)
 add_group_pmp_eapp(group-pmp-sign-master eapp/group-pmp-sign-master.c group-pmp-sign-master)
 add_group_pmp_eapp(group-pmp-sign-worker eapp/group-pmp-sign-worker.c group-pmp-sign-worker)
 target_link_libraries(group-pmp-sign-worker group-pmp-sign-crypto)
+# The SDK budgets the whole ELF, including non-loadable DWARF, against the
+# group's 2 MiB per-member EPM slice. Keep the Worker's runtime memory intact.
+set_property(TARGET group-pmp-sign-worker APPEND_STRING PROPERTY LINK_FLAGS
+  " -Wl,--strip-debug")
 
 # Shared AEAD primitives; the standalone fixture remains a separate executable.
 set(SECURITY_MBEDTLS_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/security/vendor/mbedtls-3.6.7)

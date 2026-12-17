@@ -1,7 +1,10 @@
 # Resident signing benchmark v2
 
-This is a local, Vault Transit-style signing SUBSET, not Vault, not an HTTP
-implementation and not a production key service. No network or USB is required.
+This is a Vault Transit-style signing SUBSET, not a production key service.
+The original local replay remains available. Since 2026-12-11 the optional
+HTTP path uses an Ubuntu x86 client and board CPU0 gateway; see
+[network instructions](../network/README.md). No USB is required. Plain-HTTP
+benchmark transport is not production TLS, attestation or full Vault support.
 
 ## Execution
 

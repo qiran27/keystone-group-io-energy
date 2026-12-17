@@ -31,11 +31,10 @@ static int run_prepared(const struct keystone_yxstm_layout_info *layout,
   sign_diag_record(SD_RESERVE_TAKE_BEGIN,p->request.id,batch,take_begin);
   sign_diag_record(SD_RESERVE_TAKE_RETURN,p->request.id,batch,take_return);
   p->response.start_tick=group_pmp_rdtime();
-  if (!sign_message(priv,p->request.input,p->request.input_size,p->response.signature)) return -1;
+  if (!sign_execute(priv,pub,&p->request,&p->response)) return -1;
   p->response.finish_tick=group_pmp_rdtime();
   sign_diag_record(SD_SIGN_BEGIN,p->request.id,batch,p->response.start_tick);
   sign_diag_record(SD_SIGN_END,p->request.id,batch,p->response.finish_tick);
-  memcpy(p->response.public_key,pub,sizeof(p->response.public_key));
   memcpy(io.data,&value,sizeof(value)); io.op=KEYSTONE_RESERVE_FINISH;
   sign_diag_record(SD_RESERVE_FINISH_BEGIN,p->request.id,batch,0);
   if (sign_reserve_call(&io) || !io.ok) return -1;
@@ -85,7 +84,7 @@ static int sign_worker_run(void) {
       if (!sign_request_valid(&packet.request, cmd.sequence) ||
           packet.response.id != packet.request.id || packet.response.worker != packet.worker) goto out;
       packet.response.start_tick = group_pmp_rdtime();
-      if (!sign_message(priv, packet.request.input, packet.request.input_size, packet.response.signature)) goto out;
+      if (!sign_execute(priv, pub, &packet.request, &packet.response)) goto out;
       packet.response.finish_tick = group_pmp_rdtime();
       sign_diag_record(SD_HOME_WAIT_BEGIN,packet.request.id,packet.batch,wait_begin);
       sign_diag_record(SD_HOME_WAIT_RETURN,packet.request.id,packet.batch,wait_return);
@@ -93,7 +92,6 @@ static int sign_worker_run(void) {
       sign_diag_record(SD_HOME_ACQUIRE_RETURN,packet.request.id,packet.batch,acquire_return);
       sign_diag_record(SD_SIGN_BEGIN,packet.request.id,packet.batch,packet.response.start_tick);
       sign_diag_record(SD_SIGN_END,packet.request.id,packet.batch,packet.response.finish_tick);
-      memcpy(packet.response.public_key, pub, sizeof(pub));
     }
     memcpy((void*)(uintptr_t)shared, &packet, sizeof(packet));
     __sync_synchronize();

@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define SIGN_MAGIC UINT64_C(0x5349474e53525631)
-#define SIGN_VERSION 2
+#define SIGN_VERSION 3
 #define SIGN_MAX_WORKERS 9
 #define SIGN_BATCH 9
 #define SIGN_QUEUE 64
@@ -25,6 +25,7 @@ struct sign_schedule_stats {
 #define SIGN_WORKER_READY_OFFSET 65536
 #define SIGN_UTM_BYTES 131072
 #define SIGN_KEY_NAME "bench-sign"
+#define WEB_REQUEST_REVISION "web-short-requests-v1-20261212"
 #define SIGN_OP_SIGN 1
 #define SIGN_OP_STOP 2
 
@@ -46,6 +47,12 @@ struct sign_request {
   char key_name[32];
   uint8_t input[SIGN_INPUT_MAX];
 };
+static inline int sign_request_kind(const struct sign_request* r) {
+  static const char keys[3][32]={SIGN_KEY_NAME,"bench-hmac","bench-json"};
+  unsigned i;
+  for(i=0;i<3;++i) if(!memcmp(r->key_name,keys[i],32)) return (int)i;
+  return -1;
+}
 struct sign_input {
   uint64_t magic, version, exchange, count;
   struct sign_request requests[SIGN_BATCH];
@@ -79,10 +86,10 @@ static inline int sign_config_valid(const struct sign_config* c) {
 /* A public BENCHMARK admission policy, not client authentication. No Host
  * identity or scheduling hint grants authority over a production key. */
 static inline int sign_request_valid(const struct sign_request* r, uint64_t expected) {
-  static const char name[32] = SIGN_KEY_NAME;
+  const int kind=sign_request_kind(r);
   return r->id == expected && r->id && r->id <= SIGN_MAX_REQUESTS &&
       r->key_version == 1 && r->input_size <= SIGN_INPUT_MAX &&
-      memcmp(r->key_name, name, sizeof(name)) == 0;
+      kind >= 0 && (kind!=1 || r->input_size==288) && (kind!=2 || r->input_size==0);
 }
 static inline void sign_make_request(struct sign_request* r, uint64_t id, size_t bytes) {
   size_t i;

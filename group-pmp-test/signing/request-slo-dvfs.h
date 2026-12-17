@@ -50,11 +50,11 @@ struct SignArrivalIntervals {
   }
 };
 
-// Frozen response curves and Pbar*T ranking, with stable-endpoint extrapolation
+// Frozen response curves and Pbar*T ranking, with measured-range interpolation
 // and confirmation of energy-only changes. Deadline protection is immediate.
 // The base provides legacy OPP/topology storage only; no online learning is used.
 struct sign_slo_dvfs : sign_energy_dvfs {
-  static const char* revision() { return "sign-v2-preplay-startup-20261205"; }
+  static const char* revision() { return "sign-v2-interpolation-only-20261211"; }
   enum { reference_reserves=21 };
   enum SloReason { energy_hold=0, energy_change=1, no_due_hold=2,
                   violation_hold=3, deadline_raise=4, predicted_infeasible=5,
@@ -102,6 +102,7 @@ struct sign_slo_dvfs : sign_energy_dvfs {
            reserve_signature==(sync_reference ? 0u : static_cast<unsigned>(reference_reserves));
   }
   void curve_table(const SignCurves::Table& value) { table=value; }
+  bool placeholder_curves=false;
   const SignCurves::Table& curve_table() const { return table; }
   unsigned fastest(unsigned mask) const {
     unsigned best=count;
@@ -116,7 +117,7 @@ struct sign_slo_dvfs : sign_energy_dvfs {
     for(unsigned f=0;f<count;++f) {
       out.energy_mj[f]=-1;
       auto& e=out.estimates[f];
-      e=table.lookup(f,rate,input_bytes,request_burst,percentile,window_ms,capacity[f]);
+      e=table.lookup(f,rate,input_bytes,request_burst,percentile,window_ms,capacity[f],placeholder_curves);
       if(e.status!=SignCurves::supported) continue;
       out.supported|=1u<<f;
       if(e.method==SignCurves::extrapolated_low || e.method==SignCurves::extrapolated_high)

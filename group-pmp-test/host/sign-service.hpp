@@ -10,6 +10,8 @@
 #include "sign-diagnostics.hpp"
 #include "sign-energy-diagnostics.hpp"
 #include "power-calibration.hpp"
+#include "sign-network.hpp"
+#include "sign-network-model.hpp"
 #include <iomanip>
 
 static std::string sign_hex(const uint8_t* data, size_t size) {
@@ -49,13 +51,17 @@ static int run_sign_service(int argc, char** argv) {
   sign_execution_mode mode = SIGN_MODE_ASYNC;
   uint64_t reserves=0;
   uint64_t deadline_ms=100, percentile=95, window_ms=200;
+  uint64_t backlog_beta_pct=0,backlog_preset=0;
   auto option = [&](const char* name,uint64_t* value,uint64_t lo,uint64_t hi) {
     const char* v=std::getenv(name);
     return !v || (parse_csv_u64(v,value) && *value>=lo && *value<=hi);
   };
   if (!option("GROUP_PMP_SIGN_DEADLINE_MS",&deadline_ms,1,60000) ||
       !option("GROUP_PMP_SIGN_PERCENTILE",&percentile,1,100) ||
-      !option("GROUP_PMP_SIGN_DVFS_WINDOW_MS",&window_ms,20,5000)) return 2;
+      !option("GROUP_PMP_SIGN_DVFS_WINDOW_MS",&window_ms,20,5000) ||
+      !option("GROUP_PMP_SIGN_BACKLOG_BETA_PCT",&backlog_beta_pct,0,50) ||
+      (backlog_beta_pct && !SignBacklog::valid_beta(backlog_beta_pct)) ||
+      !option("GROUP_PMP_SIGN_BACKLOG_PRESET",&backlog_preset,0,1)) return 2;
   uint64_t diagnostic_every=0;
   const char* diagnostic_env=std::getenv("GROUP_PMP_SIGN_WAIT_DIAGNOSTICS");
   if (diagnostic_env && (!parse_csv_u64(diagnostic_env,&diagnostic_every) || diagnostic_every>100000)) return 2;
@@ -85,6 +91,13 @@ static int run_sign_service(int argc, char** argv) {
     return phased ? sign_low_high_low_ns(id) : sign_arrival_ns(id, interval, burst);
   };
   const std::string prefix = argv[7];
+  const char* network_path=std::getenv("GROUP_PMP_SIGN_NETWORK_SOCKET");
+  const bool network_requested=network_path && *network_path;
+  const std::string workload=std::getenv("GROUP_PMP_WEB_WORKLOAD") ? std::getenv("GROUP_PMP_WEB_WORKLOAD") : "sign";
+  const bool web=workload!="sign";
+  const bool negative_probe=std::getenv("GROUP_PMP_WEB_CHECK") && !std::strcmp(std::getenv("GROUP_PMP_WEB_CHECK"),"1");
+  if((web && (!network_requested || (workload!="hmac" && workload!="json"))) ||
+     (workload=="hmac" && bytes!=256) || (workload=="json" && bytes!=0)) return 2;
   FILE* csv = std::fopen((prefix + ".csv").c_str(), "wx");
   FILE* meta = csv ? std::fopen((prefix + ".meta").c_str(), "wx") : nullptr;
   if (!csv || !meta) {
@@ -92,13 +105,19 @@ static int run_sign_service(int argc, char** argv) {
     std::cerr << "[sign] output must be new and parent directory writable" << std::endl;
     return 2;
   }
-  std::fprintf(meta, "schema=1\nservice=keystone-transit-bench-v2\nalgorithm=ecdsa-p256-sha256\n"
-      "policy=public-benchmark-key-only\nkey_name=bench-sign\nkey_source=worker-sealing-derived\n"
-      "signature_format=raw-r-s-hex\nvault_compatible=0\nnetwork=0\n"
+  std::fprintf(meta, "schema=1\nservice=keystone-transit-bench-v2\nalgorithm=%s\n"
+      "policy=public-benchmark-key-only\nkey_name=%s\nkey_source=%s\n"
+      "signature_format=%s\nvault_compatible=0\nnetwork=%u\n"
       "placement=host-master-cpu0-workers-cpu1-3\nworkers=%llu\nrequests=%llu\n"
       "interval_us=%llu\nburst=%llu\ninput_bytes=%llu\n",
-      (unsigned long long)workers, (unsigned long long)requests,
+      workload=="hmac"?"hmac-sha256":workload=="json"?"cjson-serialization":"ecdsa-p256-sha256",
+      sign_workload_key(workload.c_str()),web?"public-test-key-or-no-key":"worker-sealing-derived",
+      web?"not-applicable-result-buffer":"raw-r-s-hex",
+      network_requested ? 1u : 0u,(unsigned long long)workers, (unsigned long long)requests,
       (unsigned long long)interval, (unsigned long long)burst, (unsigned long long)bytes);
+  std::fprintf(meta,"workload=%s\nweb_revision=%s\ncorrectness_probe=%u\nresult_encoding=%s\n",
+      workload.c_str(),WEB_REQUEST_REVISION,negative_probe?1:0,web?"worker-result-in-legacy-response-buffer":"raw-r-s");
+  if(negative_probe) std::fprintf(meta,"energy_comparison_eligible=0\n");
   std::fprintf(meta, "mode=%s\nsubmission_policy=%s\n",
       sign_mode_name(mode), sign_submission_policy(mode));
   std::fprintf(meta,"sync_revision=%s\nsign_protocol_version=%u\n"
@@ -109,10 +128,11 @@ static int run_sign_service(int argc, char** argv) {
       sign_sequence_id(requests,interval,burst,bytes,phased?argv[9]:"constant").c_str());
   std::fprintf(meta,"slo_revision=sign-response-slo-v2\nslo_deadline_ns=%llu\n"
       "slo_required_ratio=%.2f\nslo_target_percentile=%llu\nslo_window_ms=%llu\n"
-      "slo_clock=scheduled-arrival-to-host-receipt\nslo_percentile=nearest-rank\n"
+      "slo_clock=%s\nslo_percentile=nearest-rank\n"
       "slo_evaluation=post-service-all-requests\n",
       (unsigned long long)(deadline_ms*1000000),percentile/100.0,
-      (unsigned long long)percentile,(unsigned long long)window_ms);
+      (unsigned long long)percentile,(unsigned long long)window_ms,
+      network_requested && !web ? "client-scheduled-arrival-to-client-full-response" : "scheduled-arrival-to-host-receipt");
   if (phased) std::fprintf(meta, "arrival_profile=%s\nphase_seconds=%s\nphase_rates_rps=%s\n",
       argv[9],sync_phase ? "15,10,15" : "20,20,20",
       sync_phase ? "200,1200,200" : high_load ? "750,1000,750" : "200,400,200");
@@ -133,6 +153,11 @@ static int run_sign_service(int argc, char** argv) {
       KEYSTONE_GROUP_EVENT_MASK(KEYSTONE_GROUP_EVENT_WATCHDOG) |
       KEYSTONE_GROUP_EVENT_MASK(KEYSTONE_GROUP_EVENT_HEARTBEAT);
   std::vector<SignSample> samples(requests);
+  // The local matrix also measures Master acceptance -> Host receipt in one
+  // hardware timebase. Never subtract an rdtime value from CLOCK_MONOTONIC_RAW.
+  const bool receipt_trace = !network_requested && std::getenv("GROUP_PMP_SIGN_RECEIPT_TICKS") &&
+      std::strcmp(std::getenv("GROUP_PMP_SIGN_RECEIPT_TICKS"), "1")==0;
+  std::vector<uint64_t> receipt_ticks(receipt_trace ? requests : 0);
   std::vector<EnclaveInstance> enclaves;
   std::set<uint64_t> worker_exits;
   Keystone::KeystoneDevice device;
@@ -159,8 +184,17 @@ static int run_sign_service(int argc, char** argv) {
   uint64_t event_batch_empty=0, event_batch_max=0;
   sign_slo_dvfs controller;
   SignSyncModel sync_model;
+  SignNetworkModel network_model;
+  SignNetwork network;
+  network.workload=workload; network.negative_probe=negative_probe;
+  struct NetworkProgress { uint64_t raw, planned, ingress, admitted, host_completed, client_completed; };
+  std::vector<NetworkProgress> network_progress;
   SignDeadlineCohorts cohorts;
   SignServicePolicy policy;
+  SignBacklogRun backlog;
+  backlog.beta_pct=static_cast<unsigned>(backlog_beta_pct);
+  backlog.controlled=backlog_preset!=0;
+  const bool experiment=backlog.beta_pct || backlog.controlled;
   controller.settings(deadline_ms,percentile,window_ms);
   cohorts.deadline_ns=deadline_ms*UINT64_C(1000000);
   struct Decision {
@@ -187,6 +221,8 @@ static int run_sign_service(int argc, char** argv) {
     uint64_t released=arrived;
     while (released<requests && arrival(released+1)<=now) ++released;
     arrived=released;
+    if(network.enabled && network_progress.size()<20000)
+      network_progress.push_back({began+now,released,network.ingress,output.accepted,received,network.client_completed});
     calibration.sample(began+now,released,output.accepted,received,final_sample);
     if (final_sample) calibration.end_ns=began+now;
   };
@@ -200,25 +236,46 @@ static int run_sign_service(int argc, char** argv) {
     if (received>output.accepted || output.accepted>arrived)
       throw std::runtime_error("invalid signing controller progress counters");
     if (arrived==requests) controller.close_input();
-    cohorts.advance(now,arrived,[&](uint64_t i) { return arrival(i+1); },
-                    [&](uint64_t i) { return samples[i].received_ns; });
+    cohorts.advance(network.enabled && !web ? std::min(now,network.watermark) : now,arrived,
+                    [&](uint64_t i) { return arrival(i+1); },
+                    [&](uint64_t i) { return network.enabled && !web ? network.client_received[i] : samples[i].received_ns; });
   };
   auto sample_pressure = [&](uint64_t now) {
     if (now < controller.next_ns || ended) return;
     // Count only released input, including Host backlog hidden by Master credits.
     observe_progress(now);
-    controller.decide(now, arrived, received,output.accepted,cohorts);
-    const bool changed=policy.requested!=controller.khz[controller.opp];
-    policy.set(controller.khz[controller.opp]);
+    controller.decide(now, arrived, network.enabled && !web ? network.client_completed : received,output.accepted,cohorts);
+    // Preserve the forecast OPP; only the actuator sees the temporary low OPP.
+    unsigned target=controller.khz[controller.opp];
+    SignBacklog::Check check={};
+    if (backlog.active) {
+      check=backlog.check(now,arrived,output.accepted,received,policy.requested,controller);
+      target=check.target;
+    }
+    const bool changed=policy.requested!=target;
+    try { policy.set(target); }
+    catch (...) {
+      if (backlog.active) {
+        check.write_rc=-1; check.requested=policy.requested;
+        backlog.record(check);
+      }
+      throw;
+    }
     const uint64_t applied=changed ? monotonic_raw_ns()-began : 0;
     if (changed) controller.applied(applied);
+    unsigned actual=0;
+    std::ifstream actual_frequency(policy.dir+"/scaling_cur_freq");
+    if (!(actual_frequency>>actual)) actual=0; // Unavailable, not zero MHz.
+    if (backlog.active) {
+      check.applied_ns=applied; check.requested=policy.requested; check.actual=actual;
+      backlog.record(check);
+    }
     Decision d={};
     d.ns=now; d.window_ns=controller.window_ns;
-    d.arrived=arrived; d.accepted=output.accepted; d.received=received;
+    d.arrived=arrived; d.accepted=output.accepted; d.received=network.enabled && !web ? network.client_completed : received;
     d.due=controller.due_window; d.late=controller.late_window; d.apply_ns=applied;
     d.khz=policy.requested;
-    std::ifstream actual_frequency(policy.dir+"/scaling_cur_freq");
-    if (!(actual_frequency>>d.actual_khz)) d.actual_khz=0; // Unavailable, not zero MHz.
+    d.actual_khz=actual;
     d.feasible=controller.feasible_mask; d.supported=controller.supported_mask;
     d.reason=controller.slo_reason; d.closed=controller.input_closed;
     d.feedback_valid=controller.feedback_valid;
@@ -308,6 +365,24 @@ static int run_sign_service(int argc, char** argv) {
     return accept_event(record);
   };
   try {
+    if (experiment && (!algo || mode!=SIGN_MODE_ASYNC || network_requested || web ||
+        phased || diagnostic_every || PowerCalibration::requested() ||
+        workers!=3 || requests!=18000 || bytes!=256 || burst!=10 ||
+        (reserves!=1 && reserves!=SIGN_RESERVES_AUTO) || percentile!=95 ||
+        window_ms!=SignBacklog::period_ms ||
+        (!backlog.controlled && !(deadline_ms==400 && (interval==12500 || interval==10000))) ||
+        !SignBacklog::eligible_point(interval,deadline_ms,backlog.beta_pct)))
+      throw std::runtime_error("unsupported local Async W3/K1 P95 W200 backlog trial");
+    if(network_requested) {
+      if(phased || !interval || diagnostic_every || mode==SIGN_MODE_SYNC_WAVE)
+        throw std::runtime_error("HTTP v1 uses constant arrivals, no legacy sync-wave or invasive diagnostics");
+      network.open_endpoint(network_path,requests,bytes);
+      std::fprintf(meta,"network_revision=%s\nnetwork_transport=http1.1-keepalive-tcp\nnetwork_tls=0\n"
+          "verification_location=%s\n"
+          "network_clock_alignment=min-rtt-four-timestamp\nnetwork_feedback=%s\n"
+          "energy_scope=%s\n",SignNetwork::revision(),web?"worker-business-and-client-response-check":"ubuntu-client-after-service",
+          web?"host-receipt":"client-receipt-watermark",web?"board-first-planned-to-last-host-result":"board-only-client-aligned-full-service-window");
+    }
     if (PowerCalibration::requested()) {
       if (algo || diagnostic_every || mode==SIGN_MODE_SYNC_WAVE ||
           (!PowerCalibration::conditional_requested() &&
@@ -328,7 +403,14 @@ static int run_sign_service(int argc, char** argv) {
     if (algo) {
       if (mode == SIGN_MODE_SYNC_WAVE || !controller.configure(static_cast<unsigned>(workers)))
         throw std::runtime_error("invalid request-DVFS topology");
-      if(mode==SIGN_MODE_SYNC) {
+      if(network.enabled) {
+        network_model.load(std::getenv("GROUP_PMP_SIGN_NETWORK_MODEL"),sign_mode_name(mode),workload,
+          std::getenv("GROUP_PMP_WEB_PLACEHOLDER") && !std::strcmp(std::getenv("GROUP_PMP_WEB_PLACEHOLDER"),"1"));
+        std::fprintf(meta,"model_provenance=%s\n",network_model.placeholder?"placeholder-not-measured":"measured");
+        network.model_placeholder=network_model.placeholder;
+        if(network_model.placeholder && !negative_probe) std::fprintf(meta,"energy_comparison_eligible=0\n");
+        network_model.apply_network(controller,workers,bytes,burst,percentile,window_ms,requests,mode==SIGN_MODE_SYNC);
+      } else if(mode==SIGN_MODE_SYNC) {
         sync_model.load(std::getenv("GROUP_PMP_SIGN_SYNC_MODEL"));
         sync_model.apply(controller,workers,bytes,burst,percentile,window_ms,requests);
       }
@@ -339,33 +421,34 @@ static int run_sign_service(int argc, char** argv) {
       // Only the declared initial arrival cadence is used, never future results.
       if(!controller.initialize(interval ? 1e6*burst/interval : 0))
         throw std::runtime_error("request model startup initialization");
+      if (backlog.beta_pct && controller.startup_feasible_mask!=8)
+        throw std::runtime_error("backlog trial requires 1500 MHz as the sole feasible startup OPP");
       policy.init("/sys/devices/system/cpu/cpufreq/policy0",controller);
       decisions.reserve(8192);
       std::fprintf(meta,"dvfs_revision=%s\n",sign_slo_dvfs::revision());
       std::fprintf(meta,"dvfs_startup_policy=planned-initial-rate-model-energy-minimum\n"
           "dvfs_startup_rate_rps=%.12f\ndvfs_startup_reason=%u\ndvfs_startup_feasible_mask=%u\n",
           controller.startup_rate,controller.startup_reason,controller.startup_feasible_mask);
+      if (!experiment) std::fprintf(meta,"dvfs_initial_khz=%u\n",controller.khz[controller.opp]);
       std::fprintf(meta,"dvfs_algorithm=sign-paper-response-energy-v2\ndvfs_trace_schema=sign-paper-curves-v2\n"
-          "dvfs_service_governor=userspace\ndvfs_initial_khz=%u\ndvfs_period_ms=%u\n"
+          "dvfs_service_governor=userspace\ndvfs_period_ms=%u\n"
           "dvfs_capacity_learning=disabled-frozen-calibration\ndvfs_drain_policy=hold-current-until-complete\n"
           "dvfs_idle_policy=hold-current\ndvfs_latency_forecast=stable-regime-piecewise-linear-response-quantile\n"
           "dvfs_arrival_estimator=complete-released-arrival-intervals\n"
           "dvfs_curve_rounding=matching-whole-microsecond-burst-interval\n"
-          "dvfs_curve_exterior=nearest-two-stable-endpoints-below-frozen-capacity\n"
-          "dvfs_curve_exterior_duration=reference-input-span-plus-nonnegative-tail-trend\n"
-          "dvfs_curve_exterior_slopes=nonnegative-latency-and-power\n"
+          "dvfs_curve_exterior=disabled-exclude-unsupported-candidate\n"
           "dvfs_capacity_saturation=fastest-best-effort-not-slo-feasible\n"
           "dvfs_energy_change_confirm_windows=2\ndvfs_slo_protection=immediate\n"
           "dvfs_energy_model=reference-full-window-power-times-duration\ndvfs_latency_forecast_is_guarantee=0\n",
-          controller.khz[controller.opp],controller.window_ms);
+          controller.window_ms);
       std::fprintf(meta,"dvfs_calibration=%s\ndvfs_calibration_sha256=%s\n"
           "dvfs_curve_model=%s\ndvfs_curve_source_sha256=%s\ndvfs_curve_points=%llu\n"
           "dvfs_curve_reference_requests=%llu\ndvfs_curve_window_ms=%u\ndvfs_curve_percentile=%u\n"
           "dvfs_curve_burst=%u\ndvfs_curve_input_bytes=%u\n",
-          mode==SIGN_MODE_SYNC ? SignSyncModel::revision() : EnergyPriors::revision,
-          mode==SIGN_MODE_SYNC ? sync_model.source_sha256.c_str() : EnergyPriors::source_sha256,
-          mode==SIGN_MODE_SYNC ? SignSyncModel::revision() : SignCurvePriors::revision,
-          mode==SIGN_MODE_SYNC ? sync_model.source_sha256.c_str() : SignCurvePriors::source_sha256,
+          network.enabled ? network_model.format_revision.c_str() : mode==SIGN_MODE_SYNC ? SignSyncModel::revision() : EnergyPriors::revision,
+          network.enabled ? network_model.source_sha256.c_str() : mode==SIGN_MODE_SYNC ? sync_model.source_sha256.c_str() : EnergyPriors::source_sha256,
+          network.enabled ? network_model.format_revision.c_str() : mode==SIGN_MODE_SYNC ? SignSyncModel::revision() : SignCurvePriors::revision,
+          network.enabled ? network_model.source_sha256.c_str() : mode==SIGN_MODE_SYNC ? sync_model.source_sha256.c_str() : SignCurvePriors::source_sha256,
           (unsigned long long)controller.curve_table().count,
           (unsigned long long)controller.curve_table().reference_requests,
           controller.curve_table().window_ms,controller.curve_table().percentile,
@@ -377,7 +460,7 @@ static int run_sign_service(int argc, char** argv) {
           "dvfs_curve_scope=reference-estimate-not-target-certification\n"
           "dvfs_curve_unknown=exclude-candidate-fallback-fastest-if-none-feasible\n"
           "dvfs_curve_status=0:supported;1:missing;2:outside-range;3:context-mismatch;4:unstable-bracket;5:capacity-exceeded;6:insufficient-trend;7:invalid-trend\n"
-          "dvfs_curve_methods=0:unavailable;1:measured;2:interpolated;3:extrapolated-low;4:extrapolated-high\n"
+          "dvfs_curve_methods=0:unavailable;1:measured;2:interpolated\n"
           "dvfs_selection_reasons=0:energy-hold;1:energy-change;2:no-due-hold;3:violation-hold;"
           "4:deadline-raise;5:no-feasible;6:drain-hold;7:idle-hold;8:missing;"
           "9:out-of-range;10:context-mismatch;11:energy-confirm;12:regime-gap;13:capacity-saturated;"
@@ -461,6 +544,7 @@ static int run_sign_service(int argc, char** argv) {
     bool master_exited = false;
     while (!master_exited) {
       check_deadline();
+      network.pump(monotonic_raw_ns());
       uintptr_t value = 0;
       uint64_t eid = 0, event = 0, overflows = 0;
       uint64_t start = monotonic_raw_ns();
@@ -516,13 +600,28 @@ static int run_sign_service(int argc, char** argv) {
         if (algo) {
           // Apply the forecast OPP before the first planned arrival, not after
           // charging an artificial high-frequency startup to the service window.
-          policy.set(controller.khz[controller.opp]);
+          if (experiment) backlog.prepare(policy,controller,interval,deadline_ms,meta);
+          policy.set(experiment ? backlog.initial : controller.khz[controller.opp]);
           controller.applied(0);
           std::ifstream actual(policy.dir+"/scaling_cur_freq");
           unsigned khz=0; actual>>khz;
           std::fprintf(meta,"dvfs_startup_applied_before_window=1\ndvfs_startup_actual_khz=%u\n",khz);
+          if (experiment && khz!=backlog.initial)
+            throw std::runtime_error("signing startup frequency readback mismatch");
         }
-        began = monotonic_raw_ns();
+        if(network.enabled) {
+          network.hello(prefix,workers,interval,burst,sign_mode_name(mode),deadline_ms,percentile,window_ms);
+          while(!network.begin) {
+            check_deadline(); network.pump(monotonic_raw_ns());
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          began=network.begin;
+          while(monotonic_raw_ns()<began) {
+            check_deadline(); network.pump(monotonic_raw_ns());
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+          }
+          std::fprintf(meta,"network_clock_uncertainty_ns=%llu\n",(unsigned long long)network.uncertainty_ns);
+        } else began = monotonic_raw_ns();
         calibration.start(began,0);
         sample_energy_state(monotonic_raw_ns()-began,false);
       }
@@ -534,14 +633,17 @@ static int run_sign_service(int argc, char** argv) {
           throw std::runtime_error("duplicate/invalid result or timestamp order");
         auto& s = samples[r.id - 1];
         s.response = r; s.received_ns = monotonic_raw_ns() - began;
+        if (receipt_trace) receipt_ticks[r.id - 1]=sign_diag_tick_read();
         s.receipt_exchange = output.exchange; ++received;
-        if (received == requests) ended = began + s.received_ns;
+        if(network.enabled) network.response(r);
+        if (received == requests && (!network.enabled || web)) ended = began + s.received_ns;
       }
       sync_trace.record(SD_SYNC_HOST_RECEIPT,output);
       if (algo && output.count)
         observe_progress(samples[output.responses[output.count-1].id-1].received_ns);
       if (!ended || output.count) sample_energy_state(ended ? ended-began : monotonic_raw_ns()-began,ended!=0);
-      if (!ended || output.count) sample_calibration(ended ? ended-began : monotonic_raw_ns()-began,ended!=0);
+      if ((!network.enabled && (!ended || output.count)) || (network.enabled && (received<requests || output.count)))
+        sample_calibration(ended ? ended-began : monotonic_raw_ns()-began,ended!=0);
       sign_input input = {};
       if (algo && ended) policy.restore();
       input.magic = SIGN_MAGIC; input.version = SIGN_VERSION; input.exchange = output.exchange;
@@ -553,13 +655,15 @@ static int run_sign_service(int argc, char** argv) {
           (output.count == SIGN_BATCH || received == requests));
       while (!wake) {
         check_deadline();
+        network.pump(monotonic_raw_ns());
         uint64_t now = monotonic_raw_ns() - began;
         if (algo) sample_pressure(now);
         if (!ended) sample_energy_state(now,false);
-        if (!ended) sample_calibration(now,false);
+        if (!ended && (!network.enabled || received<requests)) sample_calibration(now,false);
         while (sent < requests && input.count < budget &&
-            arrival(sent + 1) <= now) {
-          sign_make_request(&input.requests[input.count++], sent + 1, bytes);
+            arrival(sent + 1) <= now && (!network.enabled || network.available(sent+1))) {
+          if(network.enabled) network.request(input.requests[input.count++],sent+1);
+          else sign_make_request(&input.requests[input.count++], sent + 1, bytes);
           ++sent;
         }
         // Return receipt ownership even without another arrival. In particular,
@@ -581,6 +685,9 @@ static int run_sign_service(int argc, char** argv) {
           const uint64_t until=calibration.next_ns>began+now ? calibration.next_ns-began-now : 1;
           ms=std::min<uint64_t>(ms,(until+999999)/1000000);
         }
+        // The private socket and SM event wait are different descriptors. Bound
+        // this wait while HTTP is active; never sleep one second over ingress.
+        if(network.enabled) ms=std::min<uint64_t>(ms,1);
         wake = wait_event(ms);
       }
       std::memcpy(utm + SIGN_INPUT_OFFSET, &input, sizeof(input));
@@ -598,6 +705,30 @@ static int run_sign_service(int argc, char** argv) {
       if (!dispatch_and_resume_group_ocall(device, kDefaultGroupId, sm_hart_id_for_cpu(0),
               eid, value, &enclaves, "sign-master", true)) throw std::runtime_error("resume Master");
       sync_trace.record(SD_SYNC_RESUME_END,output);
+    }
+    if(network.enabled) {
+      // Freeze the energy boundary at the CLIENT's last response, not at the
+      // later receipt/verification control messages or enclave destruction.
+      while(!network.end) {
+        check_deadline(); network.pump(monotonic_raw_ns());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if(!web) ended=network.end;
+      if(algo) policy.restore();
+      sample_calibration(ended-began,true);
+      while(!network.verified) {
+        check_deadline(); network.pump(monotonic_raw_ns());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      std::ofstream clocks(prefix+"-network-receipts.csv");
+      clocks<<"id,host_received_ns,client_received_ns,network_ingress_raw_ns\n";
+      for(size_t i=0;i<samples.size();++i) {
+        clocks<<i+1<<','<<samples[i].received_ns<<','<<network.client_received[i]<<','<<network.ingress_raw[i]<<'\n';
+        if(!web) samples[i].received_ns=network.client_received[i];
+      }
+      clocks.close(); if(!clocks) throw std::runtime_error("network receipt output failed");
+      std::fprintf(meta,"network_requests_received=%llu\nnetwork_client_verified=%llu\n",
+          (unsigned long long)network.ingress,(unsigned long long)network.client_completed);
     }
     while (worker_exits.size() != workers) {
       wait_event(1000);
@@ -661,7 +792,7 @@ static int run_sign_service(int argc, char** argv) {
       measurement.sign_elapsed+=r.finish_tick-r.start_tick;
       measurement.collect_wait+=r.complete_tick-r.finish_tick;
       sign_request req; sign_make_request(&req, i + 1, bytes);
-      const bool valid = sign_verify(r.public_key, req.input, req.input_size, r.signature) &&
+      const bool valid = (network.enabled ? network.verified : sign_verify(r.public_key, req.input, req.input_size, r.signature)) &&
           !std::memcmp(r.public_key, samples[0].response.public_key, 64);
       verified = verified && valid;
       uint64_t scheduled = arrival(i + 1);
@@ -679,6 +810,26 @@ static int run_sign_service(int argc, char** argv) {
           (unsigned long long)r.previous_id);
     }
     std::sort(latencies.begin(), latencies.end());
+    if (receipt_trace) {
+      if (!hz) throw std::runtime_error("missing RISC-V timebase");
+      std::ofstream ticks(prefix+"-enclave-latency.csv");
+      ticks << "id,accepted_tick,host_receipt_tick,timebase_hz,enclave_response_ns\n";
+      for (uint64_t i=0; i<requests; ++i) {
+        const auto& r=samples[i].response;
+        const uint64_t tick=receipt_ticks[i];
+        if (!r.accepted_tick || tick<r.complete_tick)
+          throw std::runtime_error("invalid master/host receipt tick order");
+        const uint64_t ns=static_cast<uint64_t>(
+            (static_cast<__uint128_t>(tick-r.accepted_tick)*1000000000+hz-1)/hz);
+        ticks << r.id << ',' << r.accepted_tick << ',' << tick << ',' << hz << ',' << ns << '\n';
+        receipt_ticks[i]=ns;
+      }
+      ticks.close();
+      if (!ticks) throw std::runtime_error("enclave latency output failed");
+      std::sort(receipt_ticks.begin(),receipt_ticks.end());
+      std::fprintf(meta,"enclave_clock=master-accept-to-host-receipt-v1\nenclave_p95_ns=%llu\n",
+          (unsigned long long)receipt_ticks[(requests*95+99)/100-1]);
+    }
     const uint64_t on_time=static_cast<uint64_t>(std::upper_bound(latencies.begin(),latencies.end(),
         cohorts.deadline_ns)-latencies.begin());
     // Correctness PASS and SLO feasibility are separate, including for both native controls.
@@ -759,6 +910,13 @@ static int run_sign_service(int argc, char** argv) {
     std::fprintf(meta,"slo_evaluation_complete=0\n");
   }
   if (!calibration.dump(ok)) ok=false;
+  if(network.enabled) {
+    std::ofstream progress(prefix+"-network-progress.csv");
+    progress<<"raw_ns,planned,network_ingress,admitted,host_completed,client_completed\n";
+    for(const auto& p:network_progress) progress<<p.raw<<','<<p.planned<<','<<p.ingress<<','
+        <<p.admitted<<','<<p.host_completed<<','<<p.client_completed<<'\n';
+    progress.close(); if(!progress) ok=false;
+  }
   if (energy_diag.enabled) {
     std::fprintf(meta,"energy_state_trace=sign-energy-state-v1\nenergy_state_period_ns=%llu\n"
         "energy_state_rows=%llu\nenergy_state_dropped=%llu\n",
@@ -769,6 +927,10 @@ static int run_sign_service(int argc, char** argv) {
   if (algo) {
     try { policy.restore(); }
     catch (const std::exception& e) { std::cerr << e.what() << std::endl; ok=false; }
+    if (backlog.active && !backlog.dump(prefix,meta)) ok=false;
+    if (experiment && ok && (decision_dropped ||
+        ((backlog.active || !backlog.beta_pct) &&
+         !backlog.residence(meta,decisions,arrival(requests),ended-began)))) ok=false;
     std::ofstream trace(prefix + "-request-dvfs.csv");
     trace << std::setprecision(12)
           << "elapsed_ns,window_ns,arrived,master_accepted,received,pending,requested_khz,actual_khz,"
